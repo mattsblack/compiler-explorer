@@ -26,4 +26,5 @@ export {BuildEnvSetupCeConanDirect} from './ceconan.js';
 export {BuildEnvSetupCeConanCircleDirect} from './ceconan-circle.js';
 export {BuildEnvSetupCeConanFortranDirect} from './ceconan-fortran.js';
 export {BuildEnvSetupCeConanGoDirect} from './ceconan-go.js';
+export {BuildEnvSetupCeConanOCamlDirect} from './ceconan-ocaml.js';
 export {BuildEnvSetupCeConanRustDirect} from './ceconan-rust.js';
