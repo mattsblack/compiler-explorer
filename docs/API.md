@@ -168,9 +168,21 @@ Execution Only request example:
 }
 ```
 
+A `googlebenchmark` runtime tool (no options) runs a program built with Google Benchmark, which the request has to link
+(for example `{"id": "benchmark", "version": "162"}` in `libraries`). The server appends `--benchmark_out=benchmark.json
+--benchmark_out_format=json` to the program's arguments, after any given in `args`. The result's `artifacts` (for an
+execution-only request) or `execResult.artifacts` (otherwise) then holds an entry with `type` `googlebenchmarkjson` and
+the Google Benchmark JSON, base64 encoded, in `content`. Its `context` has an extra `ce_cpu_model` field naming the CPU
+it ran on. There is no artifact if the program wrote no valid results.
+
 The filters are a JSON object with `true`/`false` values. If not supplied, defaults are used. If supplied, the provided
 filters override their default values. The `compilerOptions` is used to pass extra arguments to the back end, and is
 probably not useful for most REST users.
+
+`compilerOptions` must be an object, or `null` for none. Keys the back end does not recognise are ignored, and a
+recognised key with a value of the wrong type (for example `"skipAsm": "true"` rather than `true`) fails the request. That
+is a 400 response, or, where the request is handled through a compilation queue, a result with `code` -1 and the reason
+in `stderr`.
 
 Set `compilerOptions.darkBackgroundColours` to `true` when the output will be shown on a dark background. A compiler
 whose `supportsDarkBackgroundColours` is set then colours its output to suit one, and colours it for a light background
@@ -498,6 +510,10 @@ An example of one the easiest forms of a clientstate:
 
 `compilers` and `executors` are optional; a session without either opens as just an editor.
 
+An executor with a `benchmark` object opens as a benchmark pane. The object holds the pane's display settings, all
+optional: `chartMode` (`auto` or `bar`), `normalisation` (`absolute`, `baseline` or `noop`), `baseline` (a benchmark
+name), `showNoop` and `timeMetric` (`cpu`, the default, or `real`). `{}` gives the defaults.
+
 **Usage Examples:**
 
 ```bash
@@ -538,6 +554,12 @@ This call returns plain/text for the code that was previously saved using the bu
 
 If there were multiple editors during the saved session, you can retrieve them by setting `<sourceid>` to 1, 2, 3,
 etcetera, otherwise `<sourceid>` can be set to 1.
+
+### `GET /template/<id>` - Opens the website from a site template
+
+This call opens the website in the state of the site template with the given `id` in
+[`etc/config/site-templates.yaml`](../etc/config/site-templates.yaml), e.g. `/template/Google-Benchmark`. The link
+always reflects the template's current state. An unknown id returns a 404.
 
 ### `GET /clientstate/<base64>` - Opens the website in a given state
 

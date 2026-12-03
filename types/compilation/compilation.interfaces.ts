@@ -52,7 +52,7 @@ export type ActiveTool = {
 };
 
 // This is a legacy type that allows a single string to be passed as args but is otherwise identical to ActiveTool:
-export type LegacyCompatibleActiveTool = Exclude<ActiveTool, 'args'> & {args: string | string[]};
+export type LegacyCompatibleActiveTool = Omit<ActiveTool, 'args'> & {args: string | string[]};
 
 export type UnparsedExecutionParams = {
     args?: string | string[];
@@ -123,6 +123,7 @@ export type CompilationRequestOptions = {
         produceIr?: LLVMIrBackendOptions | null;
         produceClangir?: ClangirBackendOptions | null;
         produceOptPipeline?: OptPipelineBackendOptions | null;
+        produceRustMirOptPipeline?: boolean;
         produceDevice?: boolean;
         produceRustMir?: boolean;
         produceRustMacroExp?: boolean;
@@ -130,6 +131,7 @@ export type CompilationRequestOptions = {
         produceHaskellCore?: boolean;
         produceHaskellStg?: boolean;
         produceHaskellCmm?: boolean;
+        produceMachIr?: boolean;
         produceLeanC?: LeanCOptions | null;
         produceClojureMacroExp?: boolean;
         produceYul?: YulBackendOptions | null;
@@ -139,6 +141,11 @@ export type CompilationRequestOptions = {
         // Whether output is shown on a dark background, so colours made for one suit it better. Only sent to compilers
         // with `supportsDarkBackgroundColours`, and ignored by any other.
         darkBackgroundColours?: boolean;
+        // JSON requests may set these directly; the text and query-string forms spell them as flags instead.
+        filterAnsi?: boolean;
+        skipPopArgs?: boolean;
+        // The current name for cmakeArgs, which works for any build system.
+        buildSystemArgs?: string;
     };
     executeParameters: UnparsedExecutionParams;
     filters: ParseFiltersAndOutputOptions;
@@ -225,16 +232,18 @@ export type CompilationResult = {
     clangirOutput?: ResultLine[];
 
     optPipelineOutput?: OptPipelineOutput;
+    rustMirOptPipelineOutput?: OptPipelineOutput;
 
     cfg?: CFGResult;
 
     rustMirOutput?: ResultLine[];
-    rustMacroExpOutput?: ResultLine[];
-    rustHirOutput?: ResultLine[];
+    rustMacroExpOutput?: WithOptions<ResultLine[]>;
+    rustHirOutput?: WithOptions<ResultLine[]>;
 
     haskellCoreOutput?: ResultLine[];
     haskellStgOutput?: ResultLine[];
     haskellCmmOutput?: ResultLine[];
+    machIrOutput?: ParsedAsmResultLine[];
     leanCOutput?: ResultLine[];
     jvmBytecodeOutput?: ParsedAsmResultLine[];
 
@@ -387,3 +396,5 @@ export const WEBSOCKET_SIZE_THRESHOLD = 31 * 1024;
 // Set to 1 day to provide sufficient time for retrieval while ensuring
 // temporary data doesn't persist indefinitely
 export const TEMP_STORAGE_TTL_DAYS = 1;
+
+export type WithOptions<T> = {output: T} & Pick<CompilationResult, 'code' | 'compilationOptions'>;
