@@ -1,4 +1,5 @@
-import Foundation
-
-print("hello world")
-exit(123)
+@_cdecl("main")
+func main(argc: Int32, argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32 {
+    print("hello world")
+    return 123
+}
