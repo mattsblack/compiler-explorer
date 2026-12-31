@@ -36,10 +36,9 @@ declare module '*.pug' {
     export default content;
 }
 
-// Side-effect CSS/SCSS imports; webpack handles the actual bundling. TS6 defaults
+// Side-effect CSS imports; webpack handles the actual bundling. TS6 defaults
 // noUncheckedSideEffectImports to true, so these need ambient declarations.
 declare module '*.css';
-declare module '*.scss';
 
 declare module '*.svg' {
     const src: string;
@@ -51,7 +50,32 @@ declare module '*.png' {
     export default src;
 }
 
-declare module 'lodash.clonedeep' {
-    const cloneDeep: <T>(value: T) => T;
-    export = cloneDeep;
+// Monaco ships its Monarch grammars without type declarations.
+declare module 'monaco-editor/languages/definitions/*' {
+    export const conf: import('monaco-editor').languages.LanguageConfiguration;
+    export const language: import('monaco-editor').languages.IMonarchLanguage;
+}
+
+// Only used by patchVimIndentLine, which works around https://github.com/brijeshb42/monaco-vim/issues/175: remove both
+// together once that is fixed.
+declare module 'monaco-editor/editor/common/commands/shiftCommand' {
+    export class ShiftCommand {
+        constructor(
+            range: import('monaco-editor').Selection,
+            opts: {
+                isUnshift: boolean;
+                tabSize: number;
+                indentSize: number;
+                insertSpaces: boolean;
+                useTabStops: boolean;
+                autoIndent: number;
+            },
+            languageConfigurationService: unknown,
+        );
+    }
+}
+
+// Only used by monaco-config-tests, to check that context menus survive a diff editor being disposed.
+declare module 'monaco-editor/base/browser/ui/hover/hoverDelegateFactory.js' {
+    export function createInstantHoverDelegate(): {dispose(): void};
 }

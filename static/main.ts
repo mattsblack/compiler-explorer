@@ -22,19 +22,17 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
-// Setup sentry before anything else so we can capture errors
-import {SentryCapture, SetupSentry, setSentryLayout} from './sentry.js';
-
-SetupSentry();
+// Setup sentry before anything else so we can capture errors. This must stay the first import.
+import './sentry-init.js';
+import {SentryCapture, setSentryLayout} from './sentry.js';
 
 // Then configure the options so that window.staticRoot/httpRoot are set
 import './options.js';
+import './monaco-setup.js';
 
-import 'whatwg-fetch';
 import '@popperjs/core';
 import 'bootstrap';
 
-import clipboard from 'clipboard';
 import GoldenLayout from 'golden-layout';
 import $ from 'jquery';
 import JsCookie from 'js-cookie';
@@ -58,21 +56,25 @@ import * as BootstrapUtils from './bootstrap-utils.js';
 import {ComponentConfig, ComponentStateMap, GoldenLayoutConfig} from './components.interfaces.js';
 import * as Components from './components.js';
 import {createDragSource, createLayoutItem, toGoldenLayoutConfig} from './components.js';
-import changelogDocument from './generated/changelog.pug';
 import cookiesDocument from './generated/cookies.pug';
 import privacyDocument from './generated/privacy.pug';
+import {generatedDocs} from './generated-docs.js';
 import {CompilerExplorerOptions} from './global.js';
 import * as History from './history.js';
 import {Hub} from './hub.js';
 import {localStorage, sessionThenLocalStorage} from './local.js';
+import {preloadModeForLanguage, preloadModeForSubdomain} from './modes/_all.js';
+import {loadMonacoWorkersWithRetry} from './monaco-workers.js';
 import * as motd from './motd.js';
 import {options} from './options.js';
 import {Presentation} from './presentation.js';
 import {Printerinator} from './print-view.js';
+import {showQuickBenchWelcome} from './quick-bench-welcome.js';
 import {setupRealDark, takeUsersOutOfRealDark} from './real-dark.js';
 import {languagesService} from './services/languages.service.js';
 import {Settings, SiteSettings} from './settings.js';
 import {initialiseSharing} from './sharing.js';
+import {showStartupFailure} from './startup-failure.js';
 import {Themer} from './themes.js';
 import {deserialiseState, parseSavedLayoutState, removeEmptyLayoutItems} from './url.js';
 import {formatISODate, updateAndCalcTopBarHeight} from './utils.js';
@@ -84,8 +86,9 @@ import {setupSiteTemplateWidgetButton} from './widgets/site-templates-widget.js'
 import 'bootstrap/dist/css/bootstrap.min.css';
 import 'golden-layout/src/css/goldenlayout-base.css';
 import 'tom-select/dist/css/tom-select.bootstrap5.css';
-import './styles/colours.scss';
-import './styles/explorer.scss';
+import './styles/fontawesome-subset.css';
+import './styles/colours.css';
+import './styles/explorer.css';
 
 // Check to see if the current unload is a UI reset.
 // Forgive me the global usage here
@@ -93,10 +96,17 @@ let hasUIBeenReset = false;
 const simpleCooks = new SimpleCook();
 const historyWidget = new HistoryWidget();
 
+loadMonacoWorkersWithRetry();
+
 const policyDocuments = {
     cookies: cookiesDocument,
     privacy: privacyDocument,
 };
+
+// As the editors do, falls back to a monospace font, and copes with a font name that CSS needs quotes around ("M+ 1m")
+function getFontStack(fonts: string): string {
+    return `${CSS.supports('font-family', fonts) ? fonts : JSON.stringify(fonts)}, monospace`;
+}
 
 function setupSettings(hub: Hub): [Themer, SiteSettings] {
     const eventHub = hub.layout.eventHub;
@@ -107,6 +117,10 @@ function setupSettings(hub: Hub): [Themer, SiteSettings] {
 
     function onChange(newSettings: SiteSettings) {
         $('#settings').find('.editorsFFont').css('font-family', newSettings.editorsFFont);
+        document.documentElement.style.setProperty(
+            '--user-selected-font-stack',
+            getFontStack(newSettings.editorsFFont),
+        );
         currentSettings = newSettings;
         Settings.setStoredSettings(newSettings);
         eventHub.emit('settingsChange', newSettings);
@@ -213,8 +227,9 @@ function setupButtons(options: CompilerExplorerOptions, hub: Hub) {
     });
 
     $('#changes').on('click', () => {
-        // TODO(jeremy-rifkin): Fix types
-        alertSystem.alert('Changelog', changelogDocument.text);
+        void generatedDocs.load('changelog').then(changelogDocument => {
+            alertSystem.alert('Changelog', changelogDocument.text);
+        });
     });
 
     $.get(window.location.origin + window.httpRoot + 'bits/icons.html')
@@ -278,6 +293,15 @@ function setupButtons(options: CompilerExplorerOptions, hub: Hub) {
     });
 }
 
+// Thrown once the page has been replaced with an explanation, so start() stops without reporting it as a crash: the
+// URL is the user's, and the report can't carry it.
+class EmbedDecodeError extends Error {
+    constructor() {
+        super('Embed url decode error');
+        this.name = 'EmbedDecodeError';
+    }
+}
+
 function abortWithEmbedDecodeError(): never {
     document.write(
         '<div style="padding: 10px; background: #fa564e; color: black;">' +
@@ -288,7 +312,7 @@ function abortWithEmbedDecodeError(): never {
             '</a>.' +
             '</div>',
     );
-    throw new Error('Embed url decode error');
+    throw new EmbedDecodeError();
 }
 
 function configFromEmbedded(embeddedUrl: string, defaultLangId: string) {
@@ -591,10 +615,16 @@ function sizeCheckNavHideables() {
 
 async function start() {
     takeUsersOutOfRealDark();
+    preloadModeForSubdomain(window.location.hostname);
 
     initializeResetLayoutLink();
 
-    await languagesService.getLanguages();
+    try {
+        await languagesService.getLanguages();
+    } catch (e) {
+        showStartupFailure(e);
+        return;
+    }
 
     const hostnameParts = window.location.hostname.split('.');
     let subLangId: LanguageKey | undefined;
@@ -610,6 +640,7 @@ async function start() {
     }
 
     const defaultLangId = getDefaultLangId(subLangId);
+    preloadModeForLanguage(languagesService.getLanguagesOrFail()[defaultLangId]?.monaco);
 
     // Cookie domains are matched as a RE against the window location. This allows a flexible
     // way that works across multiple domains (e.g. godbolt.org and compiler-explorer.com).
@@ -641,7 +672,13 @@ async function start() {
         if (hashPart === '#sponsors') hashPart = '#ces';
     }
 
-    const config = findConfig(defaultConfig, options, defaultLangId);
+    let config: GoldenLayoutConfig;
+    try {
+        config = findConfig(defaultConfig, options, defaultLangId);
+    } catch (e) {
+        if (e instanceof EmbedDecodeError) return;
+        throw e;
+    }
 
     const root = $('#root');
 
@@ -674,7 +711,7 @@ async function start() {
         [layout, hub, themer, settings] = initializeLayout(defaultConfig, root);
     }
 
-    setSentryLayout(layout);
+    setSentryLayout(layout, settings.allowStoreCodeDebug);
 
     if (hub.hasTree()) {
         $('#add-tree').prop('disabled', true);
@@ -686,8 +723,6 @@ async function start() {
         layout.updateSize();
         sizeCheckNavHideables();
     }
-
-    new clipboard('.btn.clippy');
 
     function handleCtrlS(event: JQuery.KeyDownEvent<Window, undefined, Window, Window>): void {
         event.preventDefault();
@@ -723,13 +758,7 @@ async function start() {
     }
 
     function setupAdd<K extends keyof ComponentStateMap>(thing: JQuery, func: () => ComponentConfig<K>) {
-        createDragSource(layout, thing, func).on('dragStart', () => {
-            const addDropdown = unwrap(
-                BootstrapUtils.getDropdownInstance('#addDropdown'),
-                'Dropdown instance not found for #addDropdown',
-            );
-            addDropdown.toggle();
-        });
+        createDragSource(layout, thing, func);
 
         thing.on('click', () => {
             const config = func();
@@ -749,14 +778,16 @@ async function start() {
     });
     setupAdd($('#add-tree'), () => {
         $('#add-tree').prop('disabled', true);
-        return Components.getTree();
+        return Components.getTree(hub.getClosedTreeState());
     });
 
-    if (hashPart) {
-        const element = $(hashPart);
-        element.trigger('click');
-    }
-    initPolicies(options);
+    // Both of these can open the shared alert modal, so they wait until the welcome has been closed.
+    const afterWelcome = () => {
+        if (hashPart) $(hashPart).trigger('click');
+        initPolicies(options);
+    };
+    if (options.embedded) afterWelcome();
+    else showQuickBenchWelcome(afterWelcome);
 
     // Skip some steps if using embedded mode
     if (!options.embedded) {

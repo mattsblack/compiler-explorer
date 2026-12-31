@@ -24,42 +24,44 @@
 
 import path from 'node:path';
 
-import {splitArguments} from '../../shared/common-utils.js';
 import {CompilationInfo, ExecutionOptions} from '../../types/compilation/compilation.interfaces.js';
-import type {
-    Fix,
-    Link,
-    MessageWithLocation,
-    ResultLine,
-    ResultLineTag,
+import {UnprocessedExecResult} from '../../types/execution/execution.interfaces.js';
+import {
+    DiagnosticSeverity,
+    type Fix,
+    type Link,
+    type MessageWithLocation,
+    type ResultLine,
+    type ResultLineTag,
 } from '../../types/resultline/resultline.interfaces.js';
-import type {Artifact, ToolInfo, ToolResult} from '../../types/tool.interfaces.js';
+import type {Artifact, ToolResult} from '../../types/tool.interfaces.js';
 import {OptionsHandlerLibrary} from '../options-handler.js';
 import * as utils from '../utils.js';
-import {ToolEnv} from './base-tool.interface.js';
 import {BaseTool} from './base-tool.js';
 
-export class SonarTool extends BaseTool {
+type SonarLang = 'c' | 'cpp';
+
+type ParsedSonarOutput = {
+    output: ResultLine[];
     reproducer?: Artifact;
-    lang: string;
+};
+
+export class SonarTool extends BaseTool {
+    protected override addOptionsToToolArgs = false;
 
     static get key() {
         return 'sonar-tool';
     }
 
-    constructor(toolInfo: ToolInfo, env: ToolEnv) {
-        super(toolInfo, env);
-
-        this.addOptionsToToolArgs = false;
-        this.parseOutput = this.parseOutputAndFixes;
-        this.lang = 'cpp';
+    static langFor(compilationInfo?: CompilationInfo): SonarLang {
+        return compilationInfo?.compiler.lang === 'c' ? 'c' : 'cpp';
     }
 
-    makeURL(rule: string, lang: string): string {
+    makeURL(rule: string, lang: SonarLang): string {
         return `https://rules.sonarsource.com/${lang}/RSPEC-${rule.substring(1)}`;
     }
 
-    readTag(tag: any, output: ResultLine[], severity: number, lang: string) {
+    readTag(tag: any, output: ResultLine[], severity: DiagnosticSeverity, lang: SonarLang) {
         const text = `${tag.text} (${lang}:${tag.ruleKey})`;
         const fixes: Fix[] = tag.fixes.map(f => ({
             title: f.message,
@@ -123,10 +125,17 @@ export class SonarTool extends BaseTool {
         return lines;
     }
 
-    parseOutputAndFixes(lines: string, inputFilepath?: string, pathPrefix?: string): ResultLine[] {
-        if (!lines) return [];
+    // Everything request-specific (language, reproducer) is passed in or returned: one SonarTool instance
+    // serves every request for its tool, and runs overlap across awaits.
+    parseOutputAndFixes(
+        lines: string,
+        lang: SonarLang,
+        inputFilepath?: string,
+        pathPrefix?: string,
+    ): ParsedSonarOutput {
+        if (!lines) return {output: []};
         let output: ResultLine[] = [];
-        const lang: string = this.lang;
+        let reproducer: Artifact | undefined;
         try {
             const results = JSON.parse(this.simplifyPathes(lines, inputFilepath, pathPrefix));
             if (results.header) {
@@ -144,13 +153,13 @@ export class SonarTool extends BaseTool {
                     },
                 );
                 for (const e of results.parsingErrors) {
-                    this.readTag(e, output, 8, lang);
+                    this.readTag(e, output, DiagnosticSeverity.Error, lang);
                 }
             }
             if (results.issues && results.issues.length > 0) {
                 output.push({text: ''}, {text: '\u001B[1m\uD83D\uDC1E Issues:\u001B[0m'});
                 for (const e of results.issues) {
-                    this.readTag(e, output, 4, lang);
+                    this.readTag(e, output, DiagnosticSeverity.Warning, lang);
                 }
                 output.push({text: ''});
             } else if (!results.parsingErrors || results.parsingErrors.length === 0) {
@@ -164,7 +173,7 @@ export class SonarTool extends BaseTool {
                 );
             }
             if (results.reproducer) {
-                this.reproducer = {
+                reproducer = {
                     content: results.reproducer.content,
                     type: 'application/octet-stream',
                     name: 'sonar-reproducer.zip',
@@ -174,33 +183,7 @@ export class SonarTool extends BaseTool {
         } catch {
             output = utils.splitLines(lines).map(l => ({text: l}));
         }
-        return output;
-    }
-
-    buildCompilationCMD(
-        compilationInfo: CompilationInfo,
-        inputFilePath: string,
-        supportedLibraries?: Record<string, OptionsHandlerLibrary>,
-    ) {
-        const cmd: any[] = [];
-        cmd.push(compilationInfo.compiler.exe);
-
-        // Collecting the flags of compilation
-
-        let compileFlags: string[] = splitArguments(compilationInfo.compiler.options);
-        const includeflags = super.getIncludeArguments(
-            compilationInfo.libraries,
-            supportedLibraries || {},
-            inputFilePath ? path.dirname(inputFilePath) : undefined,
-        );
-        compileFlags = compileFlags.concat(includeflags);
-        const libOptions = super.getLibraryOptions(compilationInfo.libraries, supportedLibraries || {});
-        compileFlags = compileFlags.concat(libOptions);
-        const manualCompileFlags = compilationInfo.options.filter(option => option !== inputFilePath);
-        compileFlags = compileFlags.concat(manualCompileFlags);
-        compileFlags = compileFlags.filter(f => f !== '');
-
-        return cmd.concat(compileFlags);
+        return {output, reproducer};
     }
 
     override getDefaultExecOptions(): ExecutionOptions {
@@ -222,17 +205,48 @@ export class SonarTool extends BaseTool {
                 resolve(this.createErrorResponse('Unable to run tool'));
             });
         }
-        this.reproducer = undefined;
-        this.lang = compilationInfo.compiler.lang === 'c' ? 'c' : 'cpp';
-        let sonarArgs: string[] = (args ?? [])
-            .filter(a => !a.includes('subprocess'))
-            .concat(['--directory', path.dirname(inputFilePath), '--']);
-        sonarArgs = sonarArgs.concat(this.buildCompilationCMD(compilationInfo, inputFilePath, supportedLibraries));
+        const sonarArgs = [
+            ...(args ?? []).filter(a => !a.includes('subprocess')),
+            '--directory',
+            path.dirname(inputFilePath),
+            '--',
+            compilationInfo.compiler.exe,
+            ...this.getCompileFlags(compilationInfo, inputFilePath, supportedLibraries).filter(flag => flag !== ''),
+        ];
 
-        const res: ToolResult = await super.runTool(compilationInfo, inputFilePath, sonarArgs);
-        if (this.reproducer) {
-            res.artifact = this.reproducer;
-        }
+        return await super.runTool(compilationInfo, inputFilePath, sonarArgs);
+    }
+
+    override convertResult(
+        result: UnprocessedExecResult,
+        inputFilepath?: string,
+        exeDir?: string,
+        compilationInfo?: CompilationInfo,
+    ): ToolResult {
+        const lang = SonarTool.langFor(compilationInfo);
+        const transformedFilepath = inputFilepath ? result.filenameTransform(inputFilepath) : undefined;
+        const {output: stderr, reproducer: stderrReproducer} = this.parseOutputAndFixes(
+            result.stderr,
+            lang,
+            transformedFilepath,
+            exeDir,
+        );
+        const {output: stdout, reproducer: stdoutReproducer} = this.parseOutputAndFixes(
+            result.stdout,
+            lang,
+            transformedFilepath,
+            exeDir,
+        );
+        const res: ToolResult = {
+            id: this.tool.id,
+            name: this.tool.name,
+            code: result.code,
+            languageId: this.tool.languageId,
+            stderr,
+            stdout,
+        };
+        const reproducer = stdoutReproducer ?? stderrReproducer;
+        if (reproducer) res.artifact = reproducer;
         return res;
     }
 }

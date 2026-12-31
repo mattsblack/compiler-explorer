@@ -26,7 +26,7 @@ import {AllCompilerOverrideOptions} from './compilation/compiler-overrides.inter
 import {PossibleRuntimeTools} from './execution/execution.interfaces.js';
 import {InstructionSet} from './instructionsets.js';
 import {LanguageKey} from './languages.interfaces.js';
-import {Library} from './libraries/libraries.interfaces.js';
+import {Library, SelectedLibraryVersion} from './libraries/libraries.interfaces.js';
 import {Tool, ToolInfo} from './tool.interfaces.js';
 
 export type Remote = {
@@ -39,6 +39,12 @@ export type Remote = {
      */
     buildPath?: string;
     basePath: string;
+    /**
+     * Where the browser reaches this remote's API (e.g. its library list). A root-relative path (just `basePath`) when
+     * the remote is served from the same origin as this site, so browsers go through the site's own front door rather
+     * than `target`. Absent on compilers discovered by older versions, in which case `target + basePath` is used.
+     */
+    browserUrl?: string;
 };
 
 // What kind of release a compiler represents. Inferred from isSemVer/isNightly/semver
@@ -84,6 +90,14 @@ export type CompilerInfo = {
     needsMulti: boolean;
     adarts: string;
     supportsDeviceAsmView?: boolean;
+    /** The CE language id of the intermediate this compiler can hand on to another compiler, if any. */
+    handoffLanguage?: string;
+    /** Hands on its output only with some options, which also pick its language (e.g. clang's -E or -emit-llvm). */
+    handoffFromOptions?: boolean;
+    /** Libraries a compiler of the handed-on output needs, e.g. cppfront's for its cpp2util.h. */
+    handoffLibraries?: SelectedLibraryVersion[];
+    /** Options a compiler of the handed-on output starts with, e.g. the C++ standard it needs. */
+    handoffOptions?: string;
     supportsDemangle?: boolean;
     supportsVerboseDemangling?: boolean;
     supportsBinary?: boolean;
@@ -109,6 +123,7 @@ export type CompilerInfo = {
     supportsHaskellCoreView?: boolean;
     supportsHaskellStgView?: boolean;
     supportsHaskellCmmView?: boolean;
+    supportsMachIrView?: boolean;
     supportsLeanCView?: boolean;
     supportsJvmBytecodeView?: boolean;
     supportsClojureMacroExpView?: boolean;
@@ -173,17 +188,12 @@ export type CompilerInfo = {
     removeEmptyGccDump?: boolean;
     irArg?: string[];
     minIrArgs?: string[];
-    optPipeline?: {
-        groupName?: string;
-        supportedOptions?: string[];
-        supportedFilters?: string[];
+    optPipeline?: OptPipelineOptions & {
         arg?: string[];
         moduleScopeArg?: string[];
         noDiscardValueNamesArg?: string[];
-        monacoLanguage?: string;
-        initialOptionsState?: Record<string, boolean>;
-        initialFiltersState?: Record<string, boolean>;
     };
+    rustMirOptPipeline?: OptPipelineOptions;
     cachedPossibleArguments?: any;
     cachedMachTargets?: MachTarget[];
     nvdisasm?: string;
@@ -193,16 +203,35 @@ export type CompilerInfo = {
     $order: number;
 };
 
+type OptPipelineOptions = {
+    groupName?: string;
+    supportedOptions?: string[];
+    supportedFilters?: string[];
+    monacoLanguage?: string;
+    initialOptionsState?: Record<string, boolean>;
+    initialFiltersState?: Record<string, boolean>;
+};
+
 /** One platform tuple a Mach compiler supports, keyed by the name a user passes to `--target`. */
 export type MachTarget = {
     name: string;
-    isa: string;
-    os: string;
+    platform: string;
+    sys: string;
+    arch: string;
     abi: string;
-    object: string;
+    defaultAbi?: boolean;
+    isa?: string;
+    kind?: 'module';
+    /** Whether the compiler writes an assembly listing for the target. The asm view of one without is its objects. */
+    listing: boolean;
 };
 
 // Compiler information collected by the compiler-finder
 export type PreliminaryCompilerInfo = Omit<CompilerInfo, 'version' | 'fullVersion' | 'baseName' | 'disabledFilters'> & {
     version?: string;
 };
+
+/** Whether a compiler can hand on its output to another, with some options or any. */
+export function canHandOn(compiler: Pick<CompilerInfo, 'handoffLanguage' | 'handoffFromOptions'>): boolean {
+    return !!compiler.handoffLanguage || !!compiler.handoffFromOptions;
+}

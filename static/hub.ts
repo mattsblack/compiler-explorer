@@ -23,83 +23,33 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 import GoldenLayout, {ContentItem} from 'golden-layout';
+import $ from 'jquery';
 import _ from 'underscore';
 
+import type {UpstreamOutput} from '../types/compilation/compilation.interfaces.js';
 import {LanguageKey} from '../types/languages.interfaces.js';
 import {CompilerService} from './compiler-service.js';
 import {
-    AST_VIEW_COMPONENT_NAME,
-    CFG_VIEW_COMPONENT_NAME,
-    CLANGIR_VIEW_COMPONENT_NAME,
-    CLOJURE_MACRO_EXP_VIEW_COMPONENT_NAME,
     COMPILER_COMPONENT_NAME,
-    CONFORMANCE_VIEW_COMPONENT_NAME,
-    DEVICE_VIEW_COMPONENT_NAME,
-    DIFF_VIEW_COMPONENT_NAME,
+    DERIVED_EDITOR_COMPONENT_NAME,
     EDITOR_COMPONENT_NAME,
     EXECUTOR_COMPONENT_NAME,
-    EXPLAIN_VIEW_COMPONENT_NAME,
-    FLAGS_VIEW_COMPONENT_NAME,
-    GCC_DUMP_VIEW_COMPONENT_NAME,
-    GNAT_DEBUG_TREE_VIEW_COMPONENT_NAME,
-    GNAT_DEBUG_VIEW_COMPONENT_NAME,
-    HASKELL_CMM_VIEW_COMPONENT_NAME,
-    HASKELL_CORE_VIEW_COMPONENT_NAME,
-    HASKELL_STG_VIEW_COMPONENT_NAME,
     InferComponentState,
-    IR_VIEW_COMPONENT_NAME,
-    JVM_BYTECODE_VIEW_COMPONENT_NAME,
-    LEAN_C_VIEW_COMPONENT_NAME,
-    LLVM_OPT_PIPELINE_VIEW_COMPONENT_NAME,
-    OPT_PIPELINE_VIEW_COMPONENT_NAME,
-    OPT_VIEW_COMPONENT_NAME,
     OUTPUT_COMPONENT_NAME,
-    PP_VIEW_COMPONENT_NAME,
-    RUST_HIR_VIEW_COMPONENT_NAME,
-    RUST_MACRO_EXP_VIEW_COMPONENT_NAME,
-    RUST_MIR_VIEW_COMPONENT_NAME,
-    STACK_USAGE_VIEW_COMPONENT_NAME,
-    TOOL_COMPONENT_NAME,
-    TOOL_INPUT_VIEW_COMPONENT_NAME,
     TREE_COMPONENT_NAME,
-    YUL_VIEW_COMPONENT_NAME,
 } from './components.interfaces.js';
 import {EventHub} from './event-hub.js';
 import {EventMap} from './event-map.js';
 import {IdentifierSet} from './identifier-set.js';
-import {Ast as AstView} from './panes/ast-view.js';
-import {Cfg as CfgView} from './panes/cfg-view.js';
-import {Clangir as ClangirView} from './panes/clangir-view.js';
-import {ClojureMacroExp as ClojureMacroExpView} from './panes/clojuremacroexp-view.js';
+import {getLazyPaneDefinition, type LazyComponentName, lazyPaneNames} from './lazy-panes.js';
+import type {MultifileService} from './multifile-service.js';
 import {Compiler} from './panes/compiler.js';
-import {Conformance as ConformanceView} from './panes/conformance-view.js';
-import {DeviceAsm as DeviceView} from './panes/device-view.js';
-import {Diff} from './panes/diff.js';
+import {DerivedEditor} from './panes/derived-editor.js';
 import {Editor} from './panes/editor.js';
 import {Executor} from './panes/executor.js';
-import {ExplainView} from './panes/explain-view.js';
-import {Flags as FlagsView} from './panes/flags-view.js';
-import {GccDump as GCCDumpView} from './panes/gccdump-view.js';
-import {GnatDebug as GnatDebugView} from './panes/gnatdebug-view.js';
-import {GnatDebugTree as GnatDebugTreeView} from './panes/gnatdebugtree-view.js';
-import {HaskellCmm as HaskellCmmView} from './panes/haskellcmm-view.js';
-import {HaskellCore as HaskellCoreView} from './panes/haskellcore-view.js';
-import {HaskellStg as HaskellStgView} from './panes/haskellstg-view.js';
-import {Ir as IrView} from './panes/ir-view.js';
-import {JvmBytecode} from './panes/jvm-bytecode-view.js';
-import {LeanC as LeanCView} from './panes/leanc-view.js';
-import {OptPipeline} from './panes/opt-pipeline.js';
-import {Opt as OptView} from './panes/opt-view.js';
 import {Output} from './panes/output.js';
-import {PP as PreProcessorView} from './panes/pp-view.js';
-import {RustHir as RustHirView} from './panes/rusthir-view.js';
-import {RustMacroExp as RustMacroExpView} from './panes/rustmacroexp-view.js';
-import {RustMir as RustMirView} from './panes/rustmir-view.js';
-import {StackUsage as StackUsageView} from './panes/stack-usage-view.js';
-import {Tool} from './panes/tool.js';
-import {ToolInputView} from './panes/tool-input-view.js';
+import {Pane} from './panes/pane.js';
 import {Tree, TreeState} from './panes/tree.js';
-import {Yul as YulView} from './panes/yul-view.js';
 
 type GLC = GoldenLayout.Container;
 
@@ -114,13 +64,17 @@ export class Hub {
     public readonly executorIds: IdentifierSet = new IdentifierSet();
     public readonly treeIds: IdentifierSet = new IdentifierSet();
 
-    public trees: Tree[] = [];
+    private tree: Tree | undefined;
+    /** The tree last closed, with editors closed since then taken out of it: opening a tree again carries on with it. */
+    private closedTree: {state: TreeState; multifileService: MultifileService} | undefined;
     public editors: any[] = []; // typeof Editor
 
     public readonly compilerService: CompilerService;
 
     public deferred = true;
     public deferredEmissions: EventDescriptor[] = [];
+    private initialPanePromises: Promise<void>[] | null = null;
+    private destroyed = false;
 
     public lastOpenedLangId: LanguageKey | null;
     public subdomainLangId: string | undefined;
@@ -136,53 +90,26 @@ export class Hub {
         this.defaultLangId = defaultLangId;
         this.compilerService = new CompilerService(this.layout.eventHub);
 
-        layout.registerComponent(EDITOR_COMPONENT_NAME, (c: GLC, s: any) => this.codeEditorFactory(c, s));
-        layout.registerComponent(COMPILER_COMPONENT_NAME, (c: GLC, s: any) => this.compilerFactory(c, s));
-        layout.registerComponent(TREE_COMPONENT_NAME, (c: GLC, s: any) => this.treeFactory(c, s));
-        layout.registerComponent(EXECUTOR_COMPONENT_NAME, (c: GLC, s: any) => this.executorFactory(c, s));
-        layout.registerComponent(OUTPUT_COMPONENT_NAME, (c: GLC, s: any) => this.outputFactory(c, s));
-        layout.registerComponent(TOOL_COMPONENT_NAME, (c: GLC, s: any) => this.toolFactory(c, s));
-        layout.registerComponent(TOOL_INPUT_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.toolInputViewFactory(c, s));
-        layout.registerComponent(DIFF_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.diffFactory(c, s));
-        layout.registerComponent(OPT_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.optViewFactory(c, s));
-        layout.registerComponent(STACK_USAGE_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.stackUsageViewFactory(c, s));
-        layout.registerComponent(FLAGS_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.flagsViewFactory(c, s));
-        layout.registerComponent(PP_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.ppViewFactory(c, s));
-        layout.registerComponent(AST_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.astViewFactory(c, s));
-        layout.registerComponent(IR_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.irViewFactory(c, s));
-        layout.registerComponent(CLANGIR_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.clangirViewFactory(c, s));
-        layout.registerComponent(OPT_PIPELINE_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.optPipelineFactory(c, s));
-        // Historical LLVM-specific name preserved to keep old links working
-        layout.registerComponent(LLVM_OPT_PIPELINE_VIEW_COMPONENT_NAME, (c: GLC, s: any) =>
-            this.optPipelineFactory(c, s),
+        layout.registerComponentFactoryFunction(EDITOR_COMPONENT_NAME, (c: GLC, s: any) =>
+            this.codeEditorFactory(c, s),
         );
-        layout.registerComponent(DEVICE_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.deviceViewFactory(c, s));
-        layout.registerComponent(RUST_MIR_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.rustMirViewFactory(c, s));
-        layout.registerComponent(HASKELL_CORE_VIEW_COMPONENT_NAME, (c: GLC, s: any) =>
-            this.haskellCoreViewFactory(c, s),
+        layout.registerComponentFactoryFunction(DERIVED_EDITOR_COMPONENT_NAME, (c: GLC, s: any) =>
+            this.derivedEditorFactory(c, s),
         );
-        layout.registerComponent(HASKELL_STG_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.haskellStgViewFactory(c, s));
-        layout.registerComponent(HASKELL_CMM_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.haskellCmmViewFactory(c, s));
-        layout.registerComponent(JVM_BYTECODE_VIEW_COMPONENT_NAME, (c: GLC, s: any) => new JvmBytecode(this, c, s));
-        layout.registerComponent(LEAN_C_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.leanCViewFactory(c, s));
-        layout.registerComponent(GNAT_DEBUG_TREE_VIEW_COMPONENT_NAME, (c: GLC, s: any) =>
-            this.gnatDebugTreeViewFactory(c, s),
+        layout.registerComponentFactoryFunction(COMPILER_COMPONENT_NAME, (c: GLC, s: any) =>
+            this.compilerFactory(c, s),
         );
-        layout.registerComponent(GNAT_DEBUG_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.gnatDebugViewFactory(c, s));
-        layout.registerComponent(RUST_MACRO_EXP_VIEW_COMPONENT_NAME, (c: GLC, s: any) =>
-            this.rustMacroExpViewFactory(c, s),
+        layout.registerComponentFactoryFunction(TREE_COMPONENT_NAME, (c: GLC, s: any) => this.treeFactory(c, s));
+        layout.registerComponentFactoryFunction(EXECUTOR_COMPONENT_NAME, (c: GLC, s: any) =>
+            this.executorFactory(c, s),
         );
-        layout.registerComponent(RUST_HIR_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.rustHirViewFactory(c, s));
-        layout.registerComponent(CLOJURE_MACRO_EXP_VIEW_COMPONENT_NAME, (c: GLC, s: any) =>
-            this.clojureMacroExpViewFactory(c, s),
-        );
-        layout.registerComponent(GCC_DUMP_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.gccDumpViewFactory(c, s));
-        layout.registerComponent(CFG_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.cfgViewFactory(c, s));
-        layout.registerComponent(CONFORMANCE_VIEW_COMPONENT_NAME, (c: GLC, s: any) =>
-            this.conformanceViewFactory(c, s),
-        );
-        layout.registerComponent(EXPLAIN_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.explainViewFactory(c, s));
-        layout.registerComponent(YUL_VIEW_COMPONENT_NAME, (c: GLC, s: any) => this.yulViewFactory(c, s));
+        layout.registerComponentFactoryFunction(OUTPUT_COMPONENT_NAME, (c: GLC, s: any) => this.outputFactory(c, s));
+
+        for (const componentName of lazyPaneNames) {
+            layout.registerComponentFactoryFunction(componentName, (c: GLC, s: any) =>
+                this.createLazyPane(componentName, c, s),
+            );
+        }
 
         layout.eventHub.on(
             'editorOpen',
@@ -195,6 +122,14 @@ export class Hub {
             'editorClose',
             function (this: Hub, id: number) {
                 this.editorIds.remove(id);
+                this.closedTree?.multifileService.closeEditor(id);
+            },
+            this,
+        );
+        layout.eventHub.on(
+            'renamePane',
+            function (this: Hub) {
+                this.closedTree?.multifileService.takeNamesFromEditors();
             },
             this,
         );
@@ -247,13 +182,31 @@ export class Hub {
             },
             this,
         );
+        layout.on?.('destroy', () => {
+            this.destroyed = true;
+        });
     }
 
     public initLayout() {
         // To be called after setupSettings, as layout.init depends on them
-        this.layout.init();
-        this.undefer();
-        this.layout.eventHub.emit('initialised');
+        const pending: Promise<void>[] = [];
+        this.initialPanePromises = pending;
+        try {
+            this.layout.init();
+        } finally {
+            this.initialPanePromises = null;
+        }
+
+        const finish = () => {
+            if (this.destroyed) return;
+            this.undefer();
+            this.layout.eventHub.emit('initialised');
+        };
+        if (pending.length === 0) {
+            finish();
+        } else {
+            void Promise.all(pending).then(finish);
+        }
     }
 
     public nextTreeId(): number {
@@ -305,28 +258,38 @@ export class Hub {
         this.deferredEmissions = [];
     }
 
-    public getTreeById(id: number): Tree | undefined {
-        return this.trees.find(t => t.id === id);
+    public getTree(): Tree | undefined {
+        return this.tree;
     }
 
-    public removeTree(id: number) {
-        this.trees = this.trees.filter(t => t.id !== id);
+    public getTreeById(id: number): Tree | undefined {
+        return this.tree?.id === id ? this.tree : undefined;
     }
 
     public hasTree(): boolean {
-        return this.trees.length > 0;
+        return this.tree !== undefined;
     }
 
-    public getTreesWithEditorId(editorId: number) {
-        return this.trees.filter(tree => tree.multifileService.isEditorPartOfProject(editorId));
+    public removeTree(id: number) {
+        if (this.tree?.id !== id) return;
+        this.closedTree = {state: this.tree.currentState(), multifileService: this.tree.multifileService};
+        this.tree = undefined;
     }
 
-    public getTrees(): Tree[] {
-        return this.trees;
+    public getClosedTreeState(): TreeState | undefined {
+        if (!this.closedTree) return undefined;
+        return {...this.closedTree.state, ...this.closedTree.multifileService.getState()};
     }
 
     public getEditorById(id: number): Editor | undefined {
         return this.editors.find(e => e.id === id);
+    }
+
+    /** The id of the editor that takes the given output of the compiler pane, if there is one. */
+    public derivedEditorId(compilerId: number, output: UpstreamOutput = 'handoff'): number | undefined {
+        return this.editors.find(
+            editor => (output === 'handoff' ? editor.handoffCompiler : editor.displayedCompiler) === compilerId,
+        )?.id;
     }
 
     public removeEditor(id: number) {
@@ -430,7 +393,8 @@ export class Hub {
     }
 
     public hasOpenEditorsOrFiles() {
-        return this.editors.length > 1 || this.getTrees().length > 0;
+        // A derived editor's source comes from another editor, so it doesn't count.
+        return this.editors.filter(editor => !editor.isDerived).length > 1 || this.hasTree();
     }
 
     public updateCloseButtons(container) {
@@ -457,6 +421,86 @@ export class Hub {
 
     // Component Factories
 
+    /** Constructs a pane and runs its setup; a pane's constructor leaves that to `initialize`. */
+    private createPane<P extends Pane<any>>(
+        ctor: new (hub: Hub, container: GoldenLayout.Container) => P,
+        container: GoldenLayout.Container,
+        state: InferComponentState<P>,
+    ): P {
+        const pane = new ctor(this, container);
+        pane.initialize(state);
+        return pane;
+    }
+
+    public createLazyPane(
+        componentName: LazyComponentName,
+        container: GoldenLayout.Container,
+        state: any,
+    ): Record<string, never> {
+        const def = getLazyPaneDefinition(componentName);
+        let destroyed = false;
+        let resolveInitial: (() => void) | undefined;
+        if (this.initialPanePromises && def.dependsOn.blocksInitialCompile) {
+            this.initialPanePromises.push(
+                new Promise<void>(resolve => {
+                    resolveInitial = resolve;
+                }),
+            );
+        }
+        const settleInitial = () => {
+            if (resolveInitial) {
+                const resolve = resolveInitial;
+                resolveInitial = undefined;
+                resolve();
+            }
+        };
+
+        container.on('destroy', () => {
+            destroyed = true;
+            settleInitial();
+        });
+
+        const loadPane = () => {
+            void def.loader
+                .load()
+                .then(
+                    Ctor => {
+                        if (destroyed) return;
+                        const pane = new Ctor(this, container);
+                        (container.parent as any).instance = pane;
+                        pane.initialize(state);
+                        if (container.layoutManager.isInitialised) {
+                            pane.resize();
+                        }
+                    },
+                    () => {
+                        if (destroyed) return;
+                        this.renderAsyncPaneError(container, loadPane);
+                    },
+                )
+                .finally(settleInitial);
+        };
+
+        loadPane();
+        return {};
+    }
+
+    private renderAsyncPaneError(container: GoldenLayout.Container, retry: () => void): void {
+        const root = container.getElement();
+        root.empty();
+        const wrapper = $('<div class="async-pane-error p-3"></div>');
+        wrapper.append(
+            $('<p class="mb-2"></p>').text('Failed to load this pane. Check your connection and try again.'),
+        );
+        const button = $('<button type="button" class="btn btn-sm btn-primary async-pane-retry">Retry</button>');
+        button.on('click', () => {
+            button.prop('disabled', true).text('Retrying...');
+            retry();
+        });
+        wrapper.append(button);
+        root.append(wrapper);
+    }
+
     private codeEditorFactory(container: GoldenLayout.Container, state: InferComponentState<Editor>): Editor {
         // Ensure editors are closable: some older versions had 'isClosable' false.
         // NB there doesn't seem to be a better way to do this than reach into the config and rely on the fact nothing
@@ -465,166 +509,35 @@ export class Hub {
         _.defer(() => {
             this.updateCloseButtons(container);
         });
-        const editor = new Editor(this, state, container);
+        const editor = this.createPane(Editor, container, state);
+        this.editors.push(editor);
+        return editor;
+    }
+
+    private derivedEditorFactory(container: GoldenLayout.Container, state: InferComponentState<DerivedEditor>): Editor {
+        const editor = this.createPane(DerivedEditor, container, state);
         this.editors.push(editor);
         return editor;
     }
 
     private treeFactory(container: GoldenLayout.Container, state: TreeState): Tree {
         const tree = new Tree(this, container, state);
-        this.trees.push(tree);
+        if (!this.tree) {
+            this.tree = tree;
+            this.closedTree = undefined;
+        }
         return tree;
     }
 
     public compilerFactory(container: GoldenLayout.Container, state: InferComponentState<Compiler>): Compiler {
-        return new Compiler(this, container, state);
+        return this.createPane(Compiler, container, state);
     }
 
     public executorFactory(container: GoldenLayout.Container, state: InferComponentState<Executor>): Executor {
-        return new Executor(this, container, state);
+        return this.createPane(Executor, container, state);
     }
 
     public outputFactory(container: GoldenLayout.Container, state: InferComponentState<Output>): Output {
-        return new Output(this, container, state);
-    }
-
-    public toolFactory(container: GoldenLayout.Container, state: InferComponentState<Tool>): Tool {
-        return new Tool(this, container, state);
-    }
-
-    public diffFactory(container: GoldenLayout.Container, state: InferComponentState<Diff>): Diff {
-        return new Diff(this, container, state);
-    }
-
-    public toolInputViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<ToolInputView>,
-    ): ToolInputView {
-        return new ToolInputView(this, container, state);
-    }
-
-    public optViewFactory(container: GoldenLayout.Container, state: InferComponentState<OptView>): OptView {
-        return new OptView(this, container, state);
-    }
-
-    public stackUsageViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<StackUsageView>,
-    ): StackUsageView {
-        return new StackUsageView(this, container, state);
-    }
-
-    public flagsViewFactory(container: GoldenLayout.Container, state: InferComponentState<FlagsView>): FlagsView {
-        return new FlagsView(this, container, state);
-    }
-
-    public ppViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<PreProcessorView>,
-    ): PreProcessorView {
-        return new PreProcessorView(this, container, state);
-    }
-
-    public astViewFactory(container: GoldenLayout.Container, state: InferComponentState<AstView>): AstView {
-        return new AstView(this, container, state);
-    }
-
-    public irViewFactory(container: GoldenLayout.Container, state: InferComponentState<IrView>): IrView {
-        return new IrView(this, container, state);
-    }
-
-    public clangirViewFactory(container: GoldenLayout.Container, state: InferComponentState<ClangirView>): ClangirView {
-        return new ClangirView(this, container, state);
-    }
-
-    public optPipelineFactory(container: GoldenLayout.Container, state: InferComponentState<OptPipeline>): OptPipeline {
-        return new OptPipeline(this, container, state);
-    }
-
-    public deviceViewFactory(container: GoldenLayout.Container, state: InferComponentState<DeviceView>): DeviceView {
-        return new DeviceView(this, container, state);
-    }
-
-    public gnatDebugTreeViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<GnatDebugTreeView>,
-    ): GnatDebugTreeView {
-        return new GnatDebugTreeView(this, container, state);
-    }
-
-    public gnatDebugViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<GnatDebugView>,
-    ): GnatDebugView {
-        return new GnatDebugView(this, container, state);
-    }
-
-    public rustMirViewFactory(container: GoldenLayout.Container, state: InferComponentState<RustMirView>): RustMirView {
-        return new RustMirView(this, container, state);
-    }
-
-    public rustMacroExpViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<RustMacroExpView>,
-    ): RustMacroExpView {
-        return new RustMacroExpView(this, container, state);
-    }
-
-    public rustHirViewFactory(container: GoldenLayout.Container, state: InferComponentState<RustHirView>): RustHirView {
-        return new RustHirView(this, container, state);
-    }
-
-    public haskellCoreViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<HaskellCoreView>,
-    ): HaskellCoreView {
-        return new HaskellCoreView(this, container, state);
-    }
-
-    public haskellStgViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<HaskellStgView>,
-    ): HaskellStgView {
-        return new HaskellStgView(this, container, state);
-    }
-    public haskellCmmViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<HaskellCmmView>,
-    ): HaskellCmmView {
-        return new HaskellCmmView(this, container, state);
-    }
-
-    public leanCViewFactory(container: GoldenLayout.Container, state: InferComponentState<LeanCView>): LeanCView {
-        return new LeanCView(this, container, state);
-    }
-
-    public clojureMacroExpViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<ClojureMacroExpView>,
-    ): ClojureMacroExpView {
-        return new ClojureMacroExpView(this, container, state);
-    }
-
-    public gccDumpViewFactory(container: GoldenLayout.Container, state: InferComponentState<GCCDumpView>): GCCDumpView {
-        return new GCCDumpView(this, container, state);
-    }
-
-    public cfgViewFactory(container: GoldenLayout.Container, state: InferComponentState<CfgView>): CfgView {
-        return new CfgView(this, container, state);
-    }
-
-    public conformanceViewFactory(
-        container: GoldenLayout.Container,
-        state: InferComponentState<ConformanceView>,
-    ): ConformanceView {
-        return new ConformanceView(this, container, state);
-    }
-
-    public explainViewFactory(container: GoldenLayout.Container, state: any): ExplainView {
-        return new ExplainView(this, container, state);
-    }
-
-    public yulViewFactory(container: GoldenLayout.Container, state: InferComponentState<YulView>): YulView {
-        return new YulView(this, container, state);
+        return this.createPane(Output, container, state);
     }
 }

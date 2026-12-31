@@ -31,7 +31,7 @@ import {CompilerOverridesWidget} from './widgets/compiler-overrides.js';
 import {RuntimeToolsWidget} from './widgets/runtime-tools.js';
 
 export class CompilerShared implements ICompilerShared {
-    private domRoot: JQuery<HTMLElement>;
+    private readonly domRoot: JQuery<HTMLElement>;
     private overridesButton: JQuery<HTMLElement>;
     private overridesWidget: CompilerOverridesWidget;
     private runtimeToolsButton: JQuery<HTMLElement>;
@@ -46,6 +46,10 @@ export class CompilerShared implements ICompilerShared {
 
     public getOverrides(): ConfiguredOverrides {
         return this.overridesWidget.get();
+    }
+
+    public setOverrides(overrides: ConfiguredOverrides): void {
+        this.overridesWidget.set(overrides);
     }
 
     public getRuntimeTools(): ConfiguredRuntimeTools | undefined {

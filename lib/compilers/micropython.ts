@@ -27,7 +27,7 @@ import path from 'node:path';
 import Semver from 'semver';
 
 import {splitArguments} from '../../shared/common-utils.js';
-import type {FiledataPair} from '../../types/compilation/compilation.interfaces.js';
+import type {CompilerBackendOptions, FiledataPair} from '../../types/compilation/compilation.interfaces.js';
 import type {ConfiguredOverrides} from '../../types/compilation/compiler-overrides.interfaces.js';
 import type {BasicExecutionResult, ExecutableExecutionOptions} from '../../types/execution/execution.interfaces.js';
 import type {ParseFiltersAndOutputOptions} from '../../types/features/filters.interfaces.js';
@@ -47,7 +47,7 @@ export class MicroPythonCompiler extends BaseCompiler {
     override prepareArguments(
         userOptions: string[],
         filters: ParseFiltersAndOutputOptions,
-        backendOptions: Record<string, any>,
+        backendOptions: CompilerBackendOptions,
         inputFilename: string,
         outputFilename: string,
         libraries: SelectedLibraryVersion[],
@@ -72,9 +72,14 @@ export class MicroPythonCompiler extends BaseCompiler {
         }
     }
 
-    override fixFiltersForCompiler(filters: ParseFiltersAndOutputOptions, options: string[], files: FiledataPair[]) {
+    override fixFiltersForCompiler(
+        filters: ParseFiltersAndOutputOptions,
+        options: string[],
+        files: FiledataPair[],
+        backendOptions: CompilerBackendOptions,
+    ) {
         filters.binary = true;
-        super.fixFiltersForCompiler(filters, options, files);
+        super.fixFiltersForCompiler(filters, options, files, backendOptions);
     }
 
     override async runExecutable(

@@ -40,14 +40,18 @@ const SOURCE_COMMENT = /\s*\/\/ [\w$]+\.java:(\d+)$/;
 // TC reports refusals as a compiler does, naming the class's source file rather than CE's input file.
 const DIAGNOSTIC = /^[\w$]+\.java:(\d+): /;
 
-type Target = 'cuda' | 'opencl' | 'metal';
+type Target = 'cuda' | 'opencl' | 'metal' | 'hip';
 
 /**
  * TornadoVM's TC compiler: compiles the GPU kernels of a Java source file (static void methods
- * over primitives and TornadoVM types) to CUDA C++, OpenCL C or Metal Shading Language. javac
+ * over primitives and TornadoVM types) to CUDA C++, OpenCL C, Metal Shading Language or HIP. javac
  * runs first, then `tc emit --all` over the class files; no GPU is involved.
  */
 export class TornadoVmTcCompiler extends JavaCompiler {
+    protected override librariesOnClasspath(): boolean {
+        return false;
+    }
+
     static override get key() {
         return 'tornadovm-tc';
     }
@@ -59,7 +63,7 @@ export class TornadoVmTcCompiler extends JavaCompiler {
         super(compilerInfo, env);
         this.tornadovmHome = this.compilerProps<string>(`compiler.${this.compiler.id}.tornadovmHome`);
         const target = this.compilerProps<string>(`compiler.${this.compiler.id}.tcTarget`, 'cuda');
-        this.target = target === 'opencl' || target === 'metal' ? target : 'cuda';
+        this.target = target === 'opencl' || target === 'metal' || target === 'hip' ? target : 'cuda';
     }
 
     override optionsForFilter(filters: ParseFiltersAndOutputOptions) {
@@ -69,12 +73,13 @@ export class TornadoVmTcCompiler extends JavaCompiler {
     }
 
     override getOutputFilename(dirPath: string) {
-        const extension = {cuda: '.cu', opencl: '.cl', metal: '.metal'}[this.target];
+        const extension = {cuda: '.cu', opencl: '.cl', metal: '.metal', hip: '.hip'}[this.target];
         return path.join(dirPath, `${path.basename(this.compileFilename, this.lang.extensions[0])}${extension}`);
     }
 
     override getCompilerResultLanguageId(filters?: ParseFiltersAndOutputOptions): string | undefined {
-        return {cuda: 'cuda', opencl: 'openclc', metal: 'metal'}[this.target];
+        // CE has no HIP language: HIP compilers are listed under CUDA, whose highlighting fits TC's HIP output.
+        return {cuda: 'cuda', opencl: 'openclc', metal: 'metal', hip: 'cuda'}[this.target];
     }
 
     /** The JDK of the configured runtime (`compiler.<id>.runtime`, e.g. `.../jdk-25.0.2/bin/java`). */
@@ -118,25 +123,19 @@ export class TornadoVmTcCompiler extends JavaCompiler {
         execOptions: ExecutionOptionsWithEnv,
         filters?: ParseFiltersAndOutputOptions,
     ): Promise<CompilationResult> {
-        if (!execOptions) execOptions = this.getDefaultExecOptions();
         const dirPath = path.dirname(inputFilename);
         execOptions.customCwd = dirPath;
         // bin/tc runs `$JAVA_HOME/bin/java`, else whatever `java` is on the PATH: point it at the configured JDK.
         execOptions.env = {...execOptions.env, TORNADOVM_HOME: this.tornadovmHome, JAVA_HOME: this.javaHome()};
 
-        const sourceIndex = options.findIndex(option => option.endsWith('.java'));
+        const sourceIndex = this.sourceFileIndex(options, inputFilename);
         const {tc: tcOptions, javac: userOptions} = this.splitOptions(options.slice(0, sourceIndex));
+        // TornadoVM keeps the base argument order, so the selected libraries' jars follow the source file. javac takes
+        // only source files as positional arguments: the jars go on the javac and tc classpaths instead.
+        const libraryJars = options.slice(sourceIndex + 1);
         const preview = (await this.needsPreview()) ? ['--release', '21', '--enable-preview'] : [];
-        const classpath = (await this.tornadoApiJars()).join(':');
-        const javacOptions = [
-            ...preview,
-            '-cp',
-            classpath,
-            '-d',
-            dirPath,
-            ...userOptions,
-            ...options.slice(sourceIndex),
-        ];
+        const classpath = [...(await this.tornadoApiJars()), ...libraryJars].join(':');
+        const javacOptions = [...preview, '-cp', classpath, '-d', dirPath, ...userOptions, options[sourceIndex]];
         const javac = await this.exec(compiler, javacOptions, execOptions);
         if (javac.code !== 0) {
             return {
@@ -146,7 +145,8 @@ export class TornadoVmTcCompiler extends JavaCompiler {
         }
 
         const tcExe = path.join(this.tornadovmHome, 'bin', 'tc');
-        const tcArgs = ['emit', '--target', this.target, ...tcOptions, '--cp', dirPath, '--all'];
+        const tcClasspath = [dirPath, ...libraryJars].join(':');
+        const tcArgs = ['emit', '--target', this.target, ...tcOptions, '--cp', tcClasspath, '--all'];
         const tc = await this.exec(tcExe, tcArgs, execOptions);
         await fs.writeFile(this.getOutputFilename(dirPath), tc.stdout);
         // One refused kernel must not hide the others: their refusals stay in stderr, marking the editor.

@@ -23,13 +23,12 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 import {Modal} from 'bootstrap';
-import ClipboardJS from 'clipboard';
 import GoldenLayout from 'golden-layout';
 import $ from 'jquery';
 import _ from 'underscore';
 
 import {unwrap} from '../shared/assert.js';
-import {serialiseState} from '../shared/url-serialization.js';
+import {StateTooLargeError, serialiseState} from '../shared/url-serialization.js';
 import * as BootstrapUtils from './bootstrap-utils.js';
 import {sessionThenLocalStorage} from './local.js';
 import {options} from './options.js';
@@ -38,9 +37,7 @@ import {Settings, SiteSettings} from './settings.js';
 
 import ClickEvent = JQuery.ClickEvent;
 
-import cloneDeep from 'lodash.clonedeep';
-
-enum LinkType {
+export enum LinkType {
     Short = 0,
     Full = 1,
     Embed = 2,
@@ -145,7 +142,12 @@ export class SharingBase {
         // Update embedded links if present (works in both modes)
         if (options.embedded) {
             const strippedToLast = window.location.pathname.substring(0, window.location.pathname.lastIndexOf('/') + 1);
-            $('a.link').prop('href', strippedToLast + '#' + serialiseState(config));
+            try {
+                $('a.link').prop('href', strippedToLast + '#' + serialiseState(config));
+            } catch (e) {
+                // No link can hold this state, so the link keeps the last one that fitted.
+                if (!(e instanceof StateTooLargeError)) throw e;
+            }
         }
     }
 
@@ -187,7 +189,7 @@ export class SharingBase {
             }
         }
 
-        config = cloneDeep(config);
+        config = structuredClone(config);
         filterComponentStateImpl(config);
         return config;
     }
@@ -202,7 +204,7 @@ export class Sharing extends SharingBase {
 
     private settings: SiteSettings;
 
-    private clippyButton: ClipboardJS | null;
+    private clippyAbortController: AbortController | null;
     private readonly shareLinkDialog: HTMLElement;
 
     constructor(layout: GoldenLayout) {
@@ -220,7 +222,7 @@ export class Sharing extends SharingBase {
         });
         this.settings = Settings.getStoredSettings();
 
-        this.clippyButton = null;
+        this.clippyAbortController = null;
 
         this.initButtons();
         this.initFullCallbacks();
@@ -312,16 +314,21 @@ export class Sharing extends SharingBase {
             });
         };
 
+        this.clippyAbortController?.abort();
         const clippyElement = modal.find('button.clippy').get(0);
-        if (clippyElement != null) {
-            this.clippyButton = new ClipboardJS(clippyElement);
-            this.clippyButton.on('success', e => {
-                this.displayTooltip(permalink, 'Link copied to clipboard');
-                e.clearSelection();
-            });
-            this.clippyButton.on('error', _e => {
-                this.displayTooltip(permalink, 'Error copying to clipboard');
-            });
+        const permalinkElement = permalink.get(0);
+        if (clippyElement != null && permalinkElement instanceof HTMLInputElement) {
+            this.clippyAbortController = new AbortController();
+            clippyElement.addEventListener(
+                'click',
+                async () => {
+                    const copied = await Sharing.copyInputToClipboard(permalinkElement);
+                    this.displayTooltip(permalink, copied ? 'Link copied to clipboard' : 'Error copying to clipboard');
+                },
+                {signal: this.clippyAbortController.signal},
+            );
+        } else {
+            this.clippyAbortController = null;
         }
 
         if (currentBind === LinkType.Embed) {
@@ -331,6 +338,10 @@ export class Sharing extends SharingBase {
                 // Off any prev click handlers to avoid multiple events triggering after opening the modal more than once
                 .off('click')
                 .on('click', () => updatePermaLink());
+            embedsettings
+                .find('select')
+                .off('change')
+                .on('change', () => updatePermaLink());
         } else {
             embedsettings.hide();
         }
@@ -339,10 +350,8 @@ export class Sharing extends SharingBase {
     }
 
     private onCloseModalPane(): void {
-        if (this.clippyButton) {
-            this.clippyButton.destroy();
-            this.clippyButton = null;
-        }
+        this.clippyAbortController?.abort();
+        this.clippyAbortController = null;
     }
 
     private initButtons(): void {
@@ -447,24 +456,31 @@ export class Sharing extends SharingBase {
 
     public static getLinks(config: any, currentBind: LinkType, done: CallableFunction): void {
         const root = window.httpRoot;
-        switch (currentBind) {
-            case LinkType.Short:
-                Sharing.getShortLink(config, root, done);
-                return;
-            case LinkType.Full:
-                done(null, window.location.origin + root + '#' + serialiseState(config), false);
-                return;
-            case LinkType.Embed: {
-                const options: Record<string, boolean> = {};
-                $('#sharelinkdialog input:checked').each((i, element) => {
-                    options[$(element).data('option')] = true;
-                });
-                done(null, Sharing.getEmbeddedHtml(config, root, false, options), false);
-                return;
+        try {
+            switch (currentBind) {
+                case LinkType.Short:
+                    Sharing.getShortLink(config, root, done);
+                    return;
+                case LinkType.Full:
+                    done(null, window.location.origin + root + '#' + serialiseState(config), false);
+                    return;
+                case LinkType.Embed: {
+                    const options: Record<string, boolean | string> = {};
+                    $('#sharelinkdialog input:checked').each((i, element) => {
+                        options[$(element).data('option')] = true;
+                    });
+                    const theme = $('#share-select-theme').val();
+                    if (theme) options.theme = String(theme);
+                    done(null, Sharing.getEmbeddedHtml(config, root, false, options), false);
+                    return;
+                }
+                default:
+                    // Hmmm
+                    done('Unknown link type', null);
             }
-            default:
-                // Hmmm
-                done('Unknown link type', null);
+        } catch (e) {
+            if (!(e instanceof StateTooLargeError)) throw e;
+            done(e.message, null);
         }
     }
 
@@ -495,7 +511,7 @@ export class Sharing extends SharingBase {
         config: any,
         root: string,
         isReadOnly: boolean,
-        extraOptions: Record<string, boolean>,
+        extraOptions: Record<string, boolean | string>,
     ): string {
         const embedUrl = Sharing.getEmbeddedUrl(config, root, isReadOnly, extraOptions);
         // The attributes must be double quoted, the full url's rison contains single quotes
@@ -529,6 +545,29 @@ export class Sharing extends SharingBase {
 
     private static isNavigatorClipboardAvailable(): boolean {
         return (navigator.clipboard as Clipboard | undefined) !== undefined;
+    }
+
+    private static async copyInputToClipboard(input: HTMLInputElement): Promise<boolean> {
+        if (Sharing.isNavigatorClipboardAvailable()) {
+            try {
+                await navigator.clipboard.writeText(input.value);
+                return true;
+            } catch {
+                return false;
+            }
+        }
+
+        input.select();
+        input.setSelectionRange(0, input.value.length);
+        try {
+            const copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+            if (copied) {
+                window.getSelection()?.removeAllRanges();
+            }
+            return copied;
+        } catch {
+            return false;
+        }
     }
 
     private static updateShares(container: JQuery, url: string): void {

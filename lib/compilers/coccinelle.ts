@@ -25,7 +25,12 @@
 import {open} from 'node:fs/promises';
 import path from 'node:path';
 
-import {CacheKey, CompilationResult, ExecutionOptionsWithEnv} from '../../types/compilation/compilation.interfaces.js';
+import {
+    CacheKey,
+    CompilationResult,
+    CompilerBackendOptions,
+    ExecutionOptionsWithEnv,
+} from '../../types/compilation/compilation.interfaces.js';
 import type {PreliminaryCompilerInfo} from '../../types/compiler.interfaces.js';
 import type {BasicExecutionResult, UnprocessedExecResult} from '../../types/execution/execution.interfaces.js';
 import type {ParseFiltersAndOutputOptions} from '../../types/features/filters.interfaces.js';
@@ -60,7 +65,7 @@ export class CoccinelleCCompiler extends BaseCompiler {
         this.outputFilebase = 'output';
         this.joinSpatchStdinAndStderr = true;
         this.verbose = false;
-        this.permittedOptions = ['--debug', '--help', '--iso-limit=0', '--quiet', '--verbose', '--very-quiet.'];
+        this.permittedOptions = ['--debug', '--help', '--iso-limit=0', '--quiet', '--verbose', '--very-quiet'];
         // the output is the patched C or C++, which the asm parser would mangle
         this.asm = new AsmParserCpp();
         // ...
@@ -115,7 +120,7 @@ export class CoccinelleCCompiler extends BaseCompiler {
         ]);
     }
 
-    override optionsForBackend(backendOptions: Record<string, any>, outputFilename: string) {
+    override optionsForBackend(backendOptions: CompilerBackendOptions, outputFilename: string) {
         return super.optionsForBackend(backendOptions, outputFilename);
     }
 
@@ -175,10 +180,6 @@ export class CoccinelleCCompiler extends BaseCompiler {
         filters?: ParseFiltersAndOutputOptions,
     ): Promise<CompilationResult> {
         // here to extract contents of source and semantic patch
-        if (!execOptions) {
-            execOptions = this.getDefaultExecOptions();
-        }
-
         if (!execOptions.customCwd) {
             execOptions.customCwd = path.dirname(inputFilename);
         }

@@ -22,6 +22,8 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
+import fs from 'node:fs';
+
 import {describe, expect, it} from 'vitest';
 
 import {AsmParser} from '../lib/parsers/asm-parser.js';
@@ -29,7 +31,9 @@ import {MlirAsmParser} from '../lib/parsers/asm-parser-mlir.js';
 import {PolkaVMAsmParser} from '../lib/parsers/asm-parser-polkavm.js';
 import {PTXAsmParser} from '../lib/parsers/asm-parser-ptx.js';
 import {ResolcRiscVAsmParser} from '../lib/parsers/asm-parser-resolc-riscv.js';
+import {SassAsmParser} from '../lib/parsers/asm-parser-sass.js';
 import type {PropertyGetter} from '../lib/properties.interfaces.js';
+import {parseProperties} from '../lib/properties.js';
 import type {ParsedAsmResult} from '../types/asmresult/asmresult.interfaces.js';
 import type {ParseFiltersAndOutputOptions} from '../types/features/filters.interfaces.js';
 
@@ -198,8 +202,15 @@ describe('AsmParser binary source corner cases', () => {
     });
 
     it('should drop an instruction with no source when library code is filtered', () => {
+        const kept = instructions([dump(), '0000000000000020 <bar>:', '/tmp/example.cpp:3', nop].join('\n'), {
+            libraryCode: true,
+        });
+        expect(kept.map(line => line.text.trim())).toEqual(['nop']);
+    });
+
+    it('should not filter library code from a binary without any line records', () => {
         const kept = instructions(dump(), {libraryCode: true});
-        expect(kept).toEqual([]);
+        expect(kept).toHaveLength(2);
     });
 
     it('should take the line record that follows each function label', () => {
@@ -278,6 +289,44 @@ describe('AsmParser binary source corner cases', () => {
     it('should keep a single-line error document', () => {
         const result = parser.processBinaryAsm('<No output file>', {});
         expect(result.asm).toEqual([{text: '<No output file>', source: null}]);
+    });
+
+    it('should link 0x-prefixed llvm-objdump branch targets to their labels', () => {
+        const asm = [
+            '0000000000001000 <helper>:',
+            '    1000: c3                           \tretq',
+            '0000000000001010 <main>:',
+            '    1010: e8 eb ff ff ff               \tcallq\t0x1000 <helper>',
+            '    1015: eb fe                        \tjmp\t0x1015 <main+0x5>',
+            '    1017: e8 00 00 00 00               \tcall\t1000 <helper>',
+        ].join('\n');
+        const result = parser.processBinaryAsm(asm, {binary: true});
+        const calls = result.asm.filter(line => line.address !== undefined).slice(1);
+        expect(calls.map(line => line.labels)).toEqual([
+            [{name: 'helper', range: {startCol: 16, endCol: 22}}],
+            [{name: 'main', range: {startCol: 14, endCol: 18}}],
+            [{name: 'helper', range: {startCol: 13, endCol: 19}}],
+        ]);
+    });
+
+    it('should link calls to functions whose names contain + or >', () => {
+        const asm = [
+            '0000000000001129 <operator+(P, P)>:',
+            '    1129: c3                           \tret',
+            '0000000000001158 <int sq<int>(int)>:',
+            '    1158: c3                           \tret',
+            '0000000000001160 <main>:',
+            '    1160: e8 c4 ff ff ff               \tcall   1129 <operator+(P, P)>',
+            '    1165: e8 ee ff ff ff               \tcall   1158 <int sq<int>(int)>',
+            '    116a: eb c1                        \tjmp    112d <operator+(P, P)+0x4>',
+        ].join('\n');
+        const result = parser.processBinaryAsm(asm, {binary: true});
+        const calls = result.asm.filter(line => line.address !== undefined).slice(2);
+        expect(calls.map(line => line.labels?.map(label => label.name))).toEqual([
+            ['operator+(P, P)'],
+            ['int sq<int>(int)'],
+            ['operator+(P, P)'],
+        ]);
     });
 });
 
@@ -544,6 +593,98 @@ describe('AsmParser library code filtering of statically linked code in binary a
     it('should filter out a function whose code all comes from library headers', () => {
         const asm = functionFrom('/opt/compiler-explorer/gcc-15.1.0/include/c++/15.1.0/bits/vector.tcc').join('\n');
         expect(texts(new AsmParser(), asm, {libraryCode: true})).toEqual([]);
+    });
+});
+
+describe('AsmParser binary AVR interrupt handlers', () => {
+    // avr-gcc names an ISR after its vector, e.g. ISR(TIMER0_COMP_vect) becomes __vector_10, while avr-libc's crt
+    // (__vectors, __bad_interrupt) and libgcc use other __ names that should stay hidden.
+    const objdump = [
+        '00000000 <__vectors>:',
+        '   0:\t0c 94 2a 00 \tjmp\t0x54\t; 0x54 <__ctors_end>',
+        '',
+        '0000005e <__bad_interrupt>:',
+        '  5e:\t0c 94 00 00 \tjmp\t0\t; 0x0 <__vectors>',
+        '',
+        '00000062 <__vector_10>:',
+        '__vector_10():',
+        '/app/example.c:13',
+        '  62:\t2f 93       \tpush\tr18',
+        '  64:\t2f b7       \tin\tr18, 0x3f\t; 63',
+        '/app/example.c:14',
+        '  66:\t01 96       \tadiw\tr24, 0x01\t; 1',
+        '/app/example.c:19',
+        '  68:\t2f bf       \tout\t0x3f, r18\t; 63',
+        '  6a:\t2f 91       \tpop\tr18',
+        '  6c:\t18 95       \treti',
+        '',
+        '000000ae <main>:',
+        'main():',
+        '/app/example.c:21',
+        '  ae:\tb8 9a       \tsbi\t0x17, 0\t; 23',
+    ].join('\n');
+
+    describe.each([
+        'c.defaults.properties',
+        'c++.defaults.properties',
+        'objc.defaults.properties',
+        'objc++.defaults.properties',
+        'gimple.defaults.properties',
+    ])('with the binaryHideFuncRe of %s', file => {
+        const props = parseProperties(fs.readFileSync(`etc/config/${file}`, 'utf8'), file);
+        const parser = new AsmParser(((property: string, defaultValue?: unknown) =>
+            property === 'binaryHideFuncRe' ? props.binaryHideFuncRe : defaultValue) as PropertyGetter);
+
+        it.each([false, true])('should keep the handler with library code filtering %s', libraryCode => {
+            expect(parser.processBinaryAsm(objdump, {libraryCode}).asm.map(line => line.text)).toEqual([
+                '__vector_10:',
+                ' push\tr18',
+                ' in\tr18, 0x3f\t; 63',
+                ' adiw\tr24, 0x01\t; 1',
+                ' out\t0x3f, r18\t; 63',
+                ' pop\tr18',
+                ' reti',
+                'main:',
+                ' sbi\t0x17, 0\t; 23',
+            ]);
+        });
+    });
+});
+
+describe('AsmParser source lines of inlined code', () => {
+    // Julia nightly: `y = x * x` on line 2 inlines `*` from Base's int.jl
+    const juliaAsm = `	.text
+	.file	"square_generic"
+	.globl	julia_square_generic_0
+	.type	julia_square_generic_0,@function
+julia_square_generic_0:                 # @julia_square_generic_0
+; Function Signature: square_generic(Int32)
+; ┌ @ /app/example.jl:1 within \`square_generic\`
+	.file	0 "." "julia"
+	.file	1 "/app" "/app/example.jl"
+	.loc	1 1 0                           # /app/example.jl:1:0
+	.cfi_startproc
+	push	rbp
+	mov	rbp, rsp
+	mov	eax, edi
+; │ @ /app/example.jl:2 within \`square_generic\`
+; │┌ @ int.jl:89 within \`*\`
+	.file	2 "/cefs/8a/8a63_julia-nightly/share/julia/base" "int.jl"
+	.loc	2 89 1 prologue_end             # int.jl:89:1 @[ /app/example.jl:2 ]
+	imul	eax, edi
+; │└
+; │ @ /app/example.jl:3 within \`square_generic\`
+	.loc	1 3 2 epilogue_begin            # /app/example.jl:3:2
+	pop	rbp
+	ret
+.Lfunc_end0:
+	.cfi_endproc
+; └`;
+
+    it('should map an instruction inlined from Base to the line that calls it', () => {
+        const result = new AsmParser().processAsm(juliaAsm, {directives: true, commentOnly: true, labels: true});
+        const imul = result.asm.find(line => line.text.includes('imul'));
+        expect(imul?.source).toEqual({file: null, line: 2});
     });
 });
 
@@ -935,6 +1076,22 @@ vprintf,
             expect(lines[0]).toBe('');
         });
     });
+
+    describe('Library code filter', () => {
+        it('should end an extern declaration that has no parameters at its semicolon', () => {
+            const ptx = [
+                '.extern .func  (.param .b32 func_retval0) __kmpc_get_hardware_num_threads_in_block',
+                '()',
+                ';',
+                '.visible .entry kernel()',
+                '{',
+                '        ret;',
+                '}',
+            ].join('\n');
+            const result = parser.process(ptx, {libraryCode: true, directives: true});
+            expect(result.asm.map(line => line.text.trim())).toEqual(['.visible .entry kernel()', '{', 'ret;', '}']);
+        });
+    });
 });
 
 describe('MlirAsmParser tests', () => {
@@ -1221,5 +1378,111 @@ describe('PolkaVMAsmParser tests', () => {
 
         const result = parser.process(pvm, filters);
         expectParsedAsmResult(result, expected);
+    });
+
+    it('should trim whitespace in jump target lines', () => {
+        const pvm = '      : @16      (gas:   5)\n    64: ra  =   6,  jump @42';
+        const text = (trim: boolean) => parser.process(pvm, {trim}).asm.map(line => line.text);
+        expect(text(true)).toEqual(['        @16 (gas: 5)', '        ra = 6, jump @42']);
+        expect(text(false)).toEqual(['        @16      (gas:   5)', '        ra  =   6,  jump @42']);
+    });
+});
+
+describe('Text asm line limit', () => {
+    const truncatedLine = '[truncated; too many lines]';
+    const x86Asm = (lines: number) => 'square(int):\n' + '        imul    edi, edi\n'.repeat(lines - 1);
+    // nvcc puts the file table after the code that refers to it
+    const ptxAsm = (lines: number) =>
+        '.visible .entry _Z6kernelPf(\n{\n' +
+        '\t.loc\t1 3 5\n\tadd.f32 \t%f2, %f1, %f1;\n'.repeat(Math.ceil((lines - 3) / 2)) +
+        '\t.file\t1 "/app/example.cu"\n';
+
+    function withLimit<T>(parserClass: new (props: PropertyGetter) => T, maxLinesOfTextAsm: number) {
+        const props = (property: string, defaultValue?: unknown) =>
+            property === 'maxLinesOfTextAsm' ? maxLinesOfTextAsm : defaultValue;
+        return new parserClass(props as PropertyGetter);
+    }
+
+    it('should truncate text asm output over the limit', () => {
+        const asm = x86Asm(1000);
+        const result = withLimit(AsmParser, 100).process(asm, {});
+        expect(result.asm).toHaveLength(101);
+        expect(result.asm.slice(0, 100)).toEqual(new AsmParser().process(asm, {}).asm.slice(0, 100));
+        expect(result.asm[100].text).toEqual(truncatedLine);
+    });
+
+    it('should leave text asm output up to the limit unchanged', () => {
+        const parser = withLimit(AsmParser, 100);
+        for (const asm of [x86Asm(100), x86Asm(100).trimEnd(), x86Asm(99)]) {
+            expect(parser.process(asm, {})).toEqual({...parser.processAsm(asm, {}), parsingTime: expect.any(Number)});
+        }
+    });
+
+    it('should apply the limit to the filtered output, not the input', () => {
+        const asm = '\t.section\t.debug_info\n'.repeat(1000) + x86Asm(50) + '\t.section\t.debug_str\n'.repeat(1000);
+        const filters = {directives: true, labels: true};
+        const result = withLimit(AsmParser, 100).process(asm, filters);
+        expect(result).toEqual({...new AsmParser().process(asm, filters), parsingTime: expect.any(Number)});
+        expect(result.asm.map(line => line.text)).not.toContain(truncatedLine);
+    });
+
+    it('should not apply the text limit to binary asm', () => {
+        const parser = withLimit(AsmParser, 10);
+        const asm = '0000000000000000 <main>:\n' + '   0:\t90                   \tnop\n'.repeat(49);
+        const lines = parser.process(asm, {binary: true}).asm.map(line => line.text);
+        expect(lines).toHaveLength(50);
+        expect(lines).not.toContain(truncatedLine);
+    });
+
+    it('should truncate PTX output over the limit, keeping source info from the file table after the cut', () => {
+        const asm = ptxAsm(1000);
+        const result = withLimit(PTXAsmParser, 100).process(asm, {});
+        expect(result.asm).toHaveLength(101);
+        expect(result.asm.slice(0, 100)).toEqual(new PTXAsmParser().process(asm, {}).asm.slice(0, 100));
+        expect(result.asm.some(line => line.source?.line === 3)).toBe(true);
+        expect(result.asm[100].text).toEqual(truncatedLine);
+    });
+
+    it('should truncate text SASS output over the limit', () => {
+        const parser = withLimit(SassAsmParser, 100);
+        const sass = '\t/*0000*/ \tIMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28] ;\n'.repeat(1000);
+        const result = parser.process(sass, {});
+        expect(result.asm).toHaveLength(101);
+        expect(result.asm[100].text).toEqual(truncatedLine);
+    });
+
+    // Parsing 300000 lines takes about 4s alone, and over vitest's 5s default with the rest of the suite running
+    it('should limit text asm output to 200000 lines by default', () => {
+        const result = new AsmParser().process(x86Asm(300000), {});
+        expect(result.asm).toHaveLength(200001);
+        expect(result.asm.at(-1)?.text).toEqual(truncatedLine);
+    }, 30_000);
+});
+
+describe('Binary asm of a Go program', () => {
+    // llvm-objdump of `go build -trimpath`: the statically linked runtime comes first, user functions last
+    const runtimeFunction = (lines: number) =>
+        '0000000000401000 <runtime.text>:\n' +
+        '0000000000401000 <internal/abi.(*Type).Kind>:\n' +
+        '; ./runtime/proc.go:482\n' +
+        '  401000: 90                           \tnop\n'.repeat(lines);
+    const userFunction =
+        '0000000000490000 <main.square>:\n' +
+        '; ./example.go:4\n' +
+        '  490000: 48 0f af c0                  \timul\trax, rax\n' +
+        '  490004: c3                           \tret\n';
+    const parser = new AsmParser(((property: string, defaultValue?: unknown) =>
+        property === 'maxLinesOfAsm' ? 100 : defaultValue) as PropertyGetter);
+
+    it('should show the user functions behind a runtime longer than the line limit when filtering library code', () => {
+        const lines = parser.processBinaryAsm(runtimeFunction(1000) + userFunction, {libraryCode: true}).asm;
+        expect(lines.map(line => line.text.trim())).toEqual(['main.square:', 'imul\trax, rax', 'ret']);
+        expect(lines[1].source).toEqual({file: null, line: 4, mainsource: true});
+    });
+
+    it('should truncate inside the runtime without the library code filter', () => {
+        const lines = parser.processBinaryAsm(runtimeFunction(1000) + userFunction, {}).asm.map(line => line.text);
+        expect(lines).not.toContain('main.square:');
+        expect(lines.at(-1)).toEqual('[truncated; too many lines]');
     });
 });

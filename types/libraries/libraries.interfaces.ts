@@ -43,7 +43,22 @@ export type Library = {
     name?: string;
 };
 
+export const libraryBuildTypes = ['Debug', 'Release'] as const;
+export type LibraryBuildType = (typeof libraryBuildTypes)[number];
+
 export type SelectedLibraryVersion = {
     id: string;
     version: string;
+    // Which prebuilt package to link. Absent means Debug, as it always has; send it only when it
+    // isn't Debug so existing requests keep their cache keys. The library is reported as unavailable when it
+    // has no Release package for the compiler (MSVC falls back to Debug).
+    buildType?: LibraryBuildType;
 };
+
+/** A library as a saved state names it: `{name, ver}` today, `{id, version}` in older links. */
+export interface StateLib {
+    id?: string;
+    name?: string;
+    ver?: string;
+    version?: string;
+}

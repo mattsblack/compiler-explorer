@@ -46,9 +46,9 @@ import {RacketPassDumpParser} from '../parsers/racket-pass-dump-parser.js';
 const bcLoadTimeoutSecs = 2;
 
 export class RacketCompiler extends BaseCompiler {
-    private raco: string;
-    private bcDisassemble: boolean;
-    private passDumpParser: RacketPassDumpParser;
+    private readonly raco: string;
+    private readonly bcDisassemble: boolean;
+    private readonly passDumpParser: RacketPassDumpParser;
 
     static get key() {
         return 'racket';
@@ -74,7 +74,7 @@ export class RacketCompiler extends BaseCompiler {
             };
         }
         this.raco = this.compilerProps<string>(`compiler.${this.compiler.id}.raco`);
-        this.passDumpParser = new RacketPassDumpParser(this.compilerProps);
+        this.passDumpParser = new RacketPassDumpParser();
         this.bcDisassemble = this.compilerProps<boolean>(`compiler.${this.compiler.id}.bcDisassemble`, false);
     }
 
@@ -125,10 +125,6 @@ export class RacketCompiler extends BaseCompiler {
         inputFilename: string,
         execOptions: ExecutionOptionsWithEnv,
     ): Promise<CompilationResult> {
-        if (!execOptions) {
-            execOptions = this.getDefaultExecOptions();
-        }
-
         if (!execOptions.customCwd) {
             execOptions.customCwd = path.dirname(inputFilename);
         }
@@ -256,13 +252,14 @@ export class RacketCompiler extends BaseCompiler {
 
         const decompileResult = await this.exec(this.raco, ['decompile', outputFilename], execOptions);
 
-        if (decompileResult.code) {
+        result.objdumpTime = bcDisassembleTime + decompileResult.execTime;
+        if (decompileResult.code && !decompileResult.truncated) {
             logger.error('Error decompiling via `raco decompile`', decompileResult);
-            result.asm = `${bcFailure}<No output: \`raco decompile\` returned ${decompileResult.code}>\n${decompileResult.stderr}`;
+            const stderr = decompileResult.stderr ? `\n${decompileResult.stderr}` : '';
+            result.asm = `${bcFailure}<No output: \`raco decompile\` returned ${decompileResult.code}>${stderr}`;
         } else {
             result.asm = bcFailure + this.postProcessObjdumpOutput(decompileResult.stdout);
         }
-        result.objdumpTime = bcDisassembleTime + decompileResult.execTime;
 
         return result;
     }
@@ -282,7 +279,18 @@ export class RacketCompiler extends BaseCompiler {
     ): Promise<OptPipelineOutput | undefined> {
         // Use a separate directory so this is not affected by the main
         // compilation (which races in parallel)
-        const pipelineDir = await this.newTempDir();
+        return await this.withTempDir(pipelineDir =>
+            this.generateOptPipelineIn(pipelineDir, inputFilename, options, filters, optPipelineOptions),
+        );
+    }
+
+    private async generateOptPipelineIn(
+        pipelineDir: string,
+        inputFilename: string,
+        options: string[],
+        filters: ParseFiltersAndOutputOptions,
+        optPipelineOptions: OptPipelineBackendOptions,
+    ): Promise<OptPipelineOutput | undefined> {
         const inputFile = this.filename(inputFilename);
         const pipelineFile = path.join(pipelineDir, path.basename(inputFile));
         await fs.copyFile(inputFile, pipelineFile);
@@ -364,6 +372,6 @@ export class RacketCompiler extends BaseCompiler {
         optPipelineOptions: OptPipelineBackendOptions,
         debugPatched?: boolean,
     ) {
-        return this.passDumpParser.process(output.stderr, filters, optPipelineOptions);
+        return this.passDumpParser.process(output.stderr);
     }
 }

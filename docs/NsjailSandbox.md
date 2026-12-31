@@ -192,13 +192,20 @@ The nsjail configuration files are already included in the repository:
 | `nsjail`                  | `nsjail`                                | Path to nsjail binary                |
 | `nsjail.config.sandbox`   | `etc/nsjail/user-execution.cfg`         | Config for user binary sandboxing    |
 | `nsjail.config.execute`   | `etc/nsjail/compilers-and-tools.cfg`    | Config for compiler sandboxing       |
+| `nsjail.extraArgs.<name>` | (none)                                  | Flags added after config `<name>`    |
+
+nsjail applies its flags in order, so `nsjail.extraArgs.<name>` overrides settings from that config file without a
+copy of it. For example `nsjail.extraArgs.sandbox=--cgroup_cpu_ms_per_sec=0` lifts the CPU quota on user binaries. Flags
+Compiler Explorer adds for each run (time limit, working directory, mounts, environment) come after these, so they
+still win.
 
 ## Step 4: Customising the nsjail configs (optional)
 
 The included nsjail configs (`etc/nsjail/user-execution.cfg` and `etc/nsjail/compilers-and-tools.cfg`) are written
-for the CE production environment but should work as-is on most local setups. Mounts for paths that don't exist on
-your system (CEFS, NVIDIA devices, Intel/ARM/QNX compilers, etc.) are silently skipped by nsjail, so there is no
-need to comment them out.
+for the CE production environment but should work as-is on most local setups. Mounts marked `mandatory: false`
+(NVIDIA devices, Intel/ARM/QNX compilers, etc.) are silently skipped by nsjail if the path doesn't exist on your system,
+so there is no need to comment them out. The other mounts must exist or nsjail won't start, so create empty
+`/cefs` and `/opt/compiler-explorer` directories if you don't have them.
 
 The main reason you might need to edit the configs is if your compilers are installed outside
 `/opt/compiler-explorer`. In that case, add a bind mount for the relevant path:
@@ -294,7 +301,7 @@ Used when running user-compiled binaries. Much more restrictive:
 | Resource          | Limit            |
 |-------------------|------------------|
 | Memory            | 200 MiB          |
-| Max processes     | 14               |
+| Max processes     | 24               |
 | CPU               | 50% of one core  |
 | Max file size     | 16 MiB           |
 | Open files        | 100              |

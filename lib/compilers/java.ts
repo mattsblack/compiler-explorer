@@ -33,6 +33,7 @@ import {
     BypassCache,
     CacheKey,
     CompilationResult,
+    ExecutionOptions,
     ExecutionOptionsWithEnv,
 } from '../../types/compilation/compilation.interfaces.js';
 import type {PreliminaryCompilerInfo} from '../../types/compiler.interfaces.js';
@@ -46,6 +47,9 @@ import {logger} from '../logger.js';
 import * as utils from '../utils.js';
 import {JavaParser} from './argument-parsers.js';
 
+// Matches the line javap starts a class with, such as `public final class Hello<T> {`
+const classHeaderRegex = /^(?:[\w-]+ )*(?:class|interface) ([^\s<{]+)/m;
+
 export class JavaCompiler extends BaseCompiler implements SimpleOutputFilenameCompiler {
     static get key() {
         return 'java';
@@ -53,8 +57,6 @@ export class JavaCompiler extends BaseCompiler implements SimpleOutputFilenameCo
 
     javaRuntime: string;
     mainRegex: RegExp;
-
-    libPaths: string[];
 
     constructor(compilerInfo: PreliminaryCompilerInfo, env: CompilationEnvironment) {
         super(
@@ -66,12 +68,20 @@ export class JavaCompiler extends BaseCompiler implements SimpleOutputFilenameCo
             env,
         );
         this.javaRuntime = this.compilerProps<string>(`compiler.${this.compiler.id}.runtime`);
-        this.mainRegex = /public static ?(.*?) void main\(java\.lang\.String\[]\)/;
-        this.libPaths = [];
+        this.mainRegex = /public static ?(.*?) void main\(java\.lang\.String(?:\[]|\.\.\.)\)/;
     }
 
     override getSharedLibraryPathsAsArguments() {
         return [];
+    }
+
+    override async exec(filepath: string, args: string[], execOptions: ExecutionOptions) {
+        // javac and javap are Java programs themselves, and pass what follows a -J to the JVM they run on
+        if (filepath === this.compiler.exe || filepath === this.compiler.objdumper) {
+            const jvmFlags = utils.jdk10RuntimeWorkaroundFlags(this.lang.id, this.compiler.semver);
+            args = [...jvmFlags.map(flag => `-J${flag}`), ...args];
+        }
+        return super.exec(filepath, args, execOptions);
     }
 
     override async runCompiler(
@@ -81,26 +91,11 @@ export class JavaCompiler extends BaseCompiler implements SimpleOutputFilenameCo
         execOptions: ExecutionOptionsWithEnv,
         filters?: ParseFiltersAndOutputOptions,
     ): Promise<CompilationResult> {
-        if (!execOptions) {
-            execOptions = this.getDefaultExecOptions();
-        }
-
-        if (!execOptions.customCwd) {
-            execOptions.customCwd = path.dirname(inputFilename);
-        }
-
-        // The items in 'options' before the source file are user inputs.
-        const sourceFileOptionIndex = options.findIndex(option => {
-            return option.endsWith('.java');
-        });
+        // The items in 'options' before the source file are user inputs (and, from orderArguments, the classpath).
+        const sourceFileOptionIndex = this.sourceFileIndex(options, inputFilename);
         const userOptions = options.slice(0, sourceFileOptionIndex);
-        const javaOptions = _.compact([...this.getClasspathArgument(), ...userOptions, inputFilename]);
-        const result = await this.exec(compiler, javaOptions, execOptions);
-        return {
-            ...this.transformToCompilationResult(result, inputFilename),
-            languageId: this.getCompilerResultLanguageId(filters),
-            instructionSet: this.getInstructionSetFromCompilerArgs(options),
-        };
+        const javaOptions = _.compact([...userOptions, inputFilename]);
+        return super.runCompiler(compiler, javaOptions, inputFilename, execOptions, filters);
     }
 
     async readdir(dirPath: string): Promise<string[]> {
@@ -124,6 +119,47 @@ export class JavaCompiler extends BaseCompiler implements SimpleOutputFilenameCo
         return classes;
     }
 
+    // javap only prints a class's annotations with `-v`, after the closing `}` of the class. As `-v` prints a lot more
+    // that we don't show, use it only for the class files that have annotations, and pick those out.
+    // Returns the annotation tables by class name.
+    async getClassAnnotations(dirPath: string, classFiles: string[], maxSize: number): Promise<Map<string, string>> {
+        const annotations = new Map<string, string>();
+        // Other JVM languages keep compiler metadata in annotations, which would only be noise
+        if (this.lang.id !== 'java') return annotations;
+
+        const annotatedFiles: string[] = [];
+        for (const classFile of classFiles) {
+            // The names of the attributes a class file uses are in its constant pool as plain text
+            const contents = await fs.readFile(path.join(dirPath, classFile));
+            if (/Runtime(?:Inv|V)isibleAnnotations/.test(contents.toString('latin1'))) annotatedFiles.push(classFile);
+        }
+        if (annotatedFiles.length === 0) return annotations;
+
+        const objResult = await this.exec(
+            this.compiler.objdumper,
+            [...this.compiler.objdumperArgs, '-v', '-p', ...annotatedFiles],
+            {maxOutput: maxSize, customCwd: dirPath},
+        );
+        let className = '';
+        let inClassBody = false;
+        let inAnnotations = false;
+        let previousLine = '';
+        for (const line of utils.splitLines(objResult.stdout)) {
+            if (/^\s+minor version: /.test(line)) {
+                className = previousLine.match(classHeaderRegex)?.[1] ?? '';
+            } else if (line.startsWith('{')) {
+                inClassBody = true;
+            } else if (line.startsWith('}')) {
+                inClassBody = false;
+            } else if (!inClassBody) {
+                if (/^\S/.test(line)) inAnnotations = /^Runtime(?:Inv|V)isibleAnnotations:/.test(line);
+                if (inAnnotations) annotations.set(className, `${annotations.get(className) ?? ''}${line.trimEnd()}\n`);
+            }
+            previousLine = line;
+        }
+        return annotations;
+    }
+
     override async objdump(outputFilename: string, result: any, maxSize: number) {
         const dirPath = path.dirname(outputFilename);
         const files = await this.readdir(dirPath);
@@ -144,6 +180,8 @@ export class JavaCompiler extends BaseCompiler implements SimpleOutputFilenameCo
             '-l',
             // Private things
             '-p',
+            // Method descriptors: they include parameters added by the compiler, which signatures leave out
+            '-s',
             // Final constants
             '-constants',
             // Verbose - ideally we'd enable this and then we get constant pools too. Needs work to parse.
@@ -155,7 +193,11 @@ export class JavaCompiler extends BaseCompiler implements SimpleOutputFilenameCo
             customCwd: dirPath,
         });
 
-        result.asm = this.splitJavapClasses(objResult.stdout).map(text => ({text}));
+        const annotations = await this.getClassAnnotations(dirPath, classFiles, maxSize);
+        result.asm = this.splitJavapClasses(objResult.stdout).map(text => {
+            const className = text.match(classHeaderRegex)?.[1] ?? '';
+            return {text: text + (annotations.get(className) ?? '')};
+        });
         if (objResult.code === 0) {
             result.objdumpTime = objResult.execTime;
         } else {
@@ -175,59 +217,88 @@ export class JavaCompiler extends BaseCompiler implements SimpleOutputFilenameCo
         key: CacheKey,
         executeParameters: ExecutableExecutionOptions,
     ): Promise<CompilationResult> {
-        const executionPackageHash = this.env.getExecutableHash(key);
-        const compileResult = await this.getOrBuildExecutable(key, BypassCache.None, executionPackageHash);
-        if (compileResult.code === 0) {
-            const extraXXFlags: string[] = [];
-            if (Semver.gte(utils.asSafeVer(this.compiler.semver), '11.0.0', true)) {
-                extraXXFlags.push('-XX:-UseDynamicNumberOfCompilerThreads');
+        const executionPackageHash = this.getExecutablePackageHash(key);
+        return await this.withBuiltExecutable(key, BypassCache.None, executionPackageHash, async compileResult => {
+            if (compileResult.code === 0) {
+                const extraXXFlags: string[] = [
+                    ...utils.jdk10RuntimeWorkaroundFlags(this.lang.id, this.compiler.semver),
+                ];
+                if (Semver.gte(utils.asSafeVer(this.compiler.semver), '11.0.0', true)) {
+                    extraXXFlags.push('-XX:-UseDynamicNumberOfCompilerThreads');
+                }
+                assert(compileResult.dirPath !== undefined);
+                executeParameters.args = [
+                    `-Xss${this.getExecutionThreadStackSize()}`, // Reduce thread stack size
+                    '-XX:CICompilerCount=2', // Reduce JIT compilation threads. 2 is minimum
+                    '-XX:-UseDynamicNumberOfGCThreads',
+                    '-XX:+UseSerialGC', // Disable parallell/concurrent garbage collector
+                    ...extraXXFlags,
+                    ...(await this.getExecutionArguments(compileResult.dirPath, executeParameters.args as string[])),
+                ];
+                const result = await this.runExecutable(this.javaRuntime, executeParameters, compileResult.dirPath);
+                return {
+                    ...result,
+                    didExecute: true,
+                    buildResult: compileResult,
+                };
             }
-            assert(compileResult.dirPath !== undefined);
-            executeParameters.args = [
-                '-Xss136K', // Reduce thread stack size
-                '-XX:CICompilerCount=2', // Reduce JIT compilation threads. 2 is minimum
-                '-XX:-UseDynamicNumberOfGCThreads',
-                '-XX:+UseSerialGC', // Disable parallell/concurrent garbage collector
-                ...extraXXFlags,
-                await this.getMainClassName(compileResult.dirPath),
-                '-cp',
-                compileResult.dirPath,
-                ...executeParameters.args,
-            ];
-            const result = await this.runExecutable(this.javaRuntime, executeParameters, compileResult.dirPath);
             return {
-                ...result,
-                didExecute: true,
+                stdout: compileResult.stdout,
+                stderr: compileResult.stderr,
+                code: compileResult.code,
+                didExecute: false,
                 buildResult: compileResult,
+                timedOut: false,
             };
-        }
-        return {
-            stdout: compileResult.stdout,
-            stderr: compileResult.stderr,
-            code: compileResult.code,
-            didExecute: false,
-            buildResult: compileResult,
-            timedOut: false,
-        };
+        });
     }
 
-    async getMainClassName(dirPath: string) {
+    getExecutionThreadStackSize(): string {
+        // Small, but JDK 8 refuses to start with less than 228K
+        return '256K';
+    }
+
+    async getExecutionArguments(dirPath: string, programArgs: string[]): Promise<string[]> {
+        // No -cp: the program runs in dirPath, and java looks in the working directory by default
+        return [await this.getMainClassName(dirPath), ...programArgs];
+    }
+
+    // Since JDK 25 a main method needs neither `public`, `static` nor a parameter (JEP 512). For one that isn't static,
+    // java creates an instance of the class first. javap leaves out private methods and constructors, which don't count.
+    private hasRelaxedMain(javapClass: string, classHeader: string, className: string): boolean {
+        const main = javapClass.match(/^ +((?:\w+ )*)void main\((?:java\.lang\.String(?:\[]|\.\.\.))?\)/m);
+        if (!main) return false;
+        if (main[1].includes('static ')) return true;
+        return !/\babstract\b/.test(classHeader) && javapClass.includes(` ${className}()`);
+    }
+
+    async findMainClass(dirPath: string): Promise<string | undefined> {
         const maxSize = this.env.ceProps('max-asm-size', 64 * 1024 * 1024);
-        const classFiles = (await fs.readdir(dirPath)).filter(f => f.endsWith('.class'));
+        const classFiles = (await this.readdir(dirPath)).filter(f => f.endsWith('.class'));
         if (classFiles.length > 0) {
             const objResult = await this.exec(this.compiler.objdumper, classFiles, {
                 maxOutput: maxSize,
                 customCwd: dirPath,
             });
-            // In case of multiple candidates, we'll just take the first one.
+            // In case of multiple candidates, we'll just take the first one, preferring those every JDK can run.
+            let relaxedMainClass: string | undefined;
             for (const javapClass of this.splitJavapClasses(objResult.stdout)) {
-                if (!this.mainRegex.test(javapClass)) continue;
-                const className = javapClass.match(/^(?:[\w-]+ )*(?:class|interface) ([^\s<{]+)/m);
-                if (className) return className[1];
+                const header = javapClass.match(classHeaderRegex);
+                if (!header) continue;
+                const [classHeader, className] = header;
+                if (this.mainRegex.test(javapClass)) return className;
+                if (!relaxedMainClass && this.hasRelaxedMain(javapClass, classHeader, className)) {
+                    relaxedMainClass = className;
+                }
             }
+            return relaxedMainClass;
         }
-        // We were unable to find a main method, let's error out assuming "Main"
-        return 'Main';
+        return undefined;
+    }
+
+    async getMainClassName(dirPath: string) {
+        // If we're unable to find a main method, let's error out assuming "Main"
+        return (await this.findMainClass(dirPath)) ?? 'Main';
     }
 
     override getArgumentParserClass() {
@@ -301,8 +372,13 @@ export class JavaCompiler extends BaseCompiler implements SimpleOutputFilenameCo
                     if (line.startsWith('Compiled from')) {
                         continue;
                     }
+                    // Show descriptors as comments, and only for methods: a field's just repeats its type
+                    const descriptor = line.match(/^(\s+)(descriptor: (.).*)$/);
+                    if (descriptor && descriptor[3] !== '(') {
+                        continue;
+                    }
                     segments.push({
-                        text: line,
+                        text: descriptor ? `${descriptor[1]}// ${descriptor[2]}` : line,
                         source: null,
                     });
                 }
@@ -438,17 +514,57 @@ export class JavaCompiler extends BaseCompiler implements SimpleOutputFilenameCo
         };
     }
 
-    getClasspathArgument(): string[] {
-        const libString = this.libPaths.join(':');
-        return libString ? ['-cp', libString] : [''];
+    static getClasspathArgument(libPaths: string[]): string[] {
+        const libString = libPaths.join(':');
+        return libString ? ['-cp', libString] : [];
     }
 
     override getIncludeArguments(libraries: SelectedLibraryVersion[], dirPath: string): string[] {
-        this.libPaths = libraries.flatMap(selectedLib => {
+        return libraries.flatMap(selectedLib => {
             const foundVersion = this.findLibVersion(selectedLib);
             if (!foundVersion) return [];
             return foundVersion.path;
         });
-        return this.libPaths;
+    }
+
+    // Whether runCompiler uses the library paths as its classpath. Subclasses that build their own classpath, or use
+    // none, keep the base argument order.
+    protected librariesOnClasspath(): boolean {
+        return true;
+    }
+
+    // Put the library paths on the classpath, before the source file, so runCompiler passes them through with the
+    // user's options. They travel in the arguments rather than on the compiler, which handles many requests at once.
+    override orderArguments(
+        options: string[],
+        inputFilename: string,
+        libIncludes: string[],
+        libOptions: string[],
+        libPaths: string[],
+        libLinks: string[],
+        userOptions: string[],
+        staticLibLinks: string[],
+    ) {
+        if (!this.librariesOnClasspath()) {
+            return super.orderArguments(
+                options,
+                inputFilename,
+                libIncludes,
+                libOptions,
+                libPaths,
+                libLinks,
+                userOptions,
+                staticLibLinks,
+            );
+        }
+        return JavaCompiler.getClasspathArgument(libIncludes).concat(
+            options,
+            userOptions,
+            [this.filename(inputFilename)],
+            libOptions,
+            libPaths,
+            libLinks,
+            staticLibLinks,
+        );
     }
 }

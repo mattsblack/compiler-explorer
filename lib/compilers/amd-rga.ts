@@ -70,10 +70,6 @@ export class AMDRGACompiler extends BaseCompiler {
         inputFilename: string,
         execOptions: ExecutionOptionsWithEnv,
     ): Promise<CompilationResult> {
-        if (!execOptions) {
-            execOptions = this.getDefaultExecOptions();
-        }
-
         if (!execOptions.customCwd) {
             execOptions.customCwd = path.dirname(inputFilename);
         }
@@ -133,7 +129,7 @@ export class AMDRGACompiler extends BaseCompiler {
         for (const file of files) {
             if (file.endsWith(outputIsaFileExt) && file.includes(outputIsaFileBase)) {
                 const filePath = path.join(outputDir, file);
-                const content = await fs.readFile(filePath, 'utf8');
+                const content = await this.readOutputText(filePath, 'ISA');
                 writeStream.write(content);
                 writeStream.write('\n\n');
             }

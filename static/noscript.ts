@@ -28,10 +28,11 @@ import $ from 'jquery';
 import '@popperjs/core';
 import 'bootstrap';
 
+import './styles/fontawesome-subset.css';
 import {Toggles} from './widgets/toggles.js';
-import './styles/noscript.scss';
+import './styles/noscript.css';
 
-$(document).on('ready', () => {
+$(() => {
     $('.button-checkbox').each(function () {
         const container = $(this);
         const span = container.find('span');

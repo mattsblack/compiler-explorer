@@ -24,6 +24,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {Buffer} from 'buffer';
@@ -32,14 +33,35 @@ import {ComponentConfig, ItemConfigType} from 'golden-layout';
 import semverParser from 'semver';
 import _ from 'underscore';
 
-import {maskRootdirKeepingAppPrefix} from '../shared/common-utils.js';
+import {maskRootdirKeepingAppPrefix, splitArguments} from '../shared/common-utils.js';
 import type {ParsedAsmResultLine} from '../types/asmresult/asmresult.interfaces.js';
 import type {CacheableValue} from '../types/cache.interfaces.js';
 import {BasicExecutionResult, UnprocessedExecResult} from '../types/execution/execution.interfaces.js';
 import {LanguageKey} from '../types/languages.interfaces.js';
-import type {Fix, ResultLine, ResultLineTag} from '../types/resultline/resultline.interfaces.js';
+import {
+    DiagnosticSeverity,
+    type Fix,
+    type ResultLine,
+    type ResultLineTag,
+} from '../types/resultline/resultline.interfaces.js';
 
 export {ce_temp_prefix, maskRootdirKeepingAppPrefix} from '../shared/common-utils.js';
+
+/**
+ * Like Promise.all, but waits for every promise to settle before rejecting with the first rejection, for work that
+ * shares something (e.g. a temporary directory) that is cleaned up as soon as this returns or throws.
+ */
+export async function allSettledOrThrow<T extends readonly unknown[]>(
+    promises: [...T],
+): Promise<{-readonly [K in keyof T]: Awaited<T[K]>}> {
+    const results = await Promise.allSettled(promises);
+    for (const result of results) {
+        if (result.status === 'rejected') throw result.reason;
+    }
+    return results.map(result => (result as PromiseFulfilledResult<unknown>).value) as {
+        -readonly [K in keyof T]: Awaited<T[K]>;
+    };
+}
 
 const tabsRe = /\t/g;
 const lineRe = /\r?\n/;
@@ -107,6 +129,13 @@ export function maskRootdir(filepath: string): string {
     return maskRootdirKeepingAppPrefix(filepath).replace(/^\/app\//, '');
 }
 
+/** Whether a path is in the directory the user's program was built in, rather than a library's or the compiler's. */
+export function isProgramFile(file: string): boolean {
+    // The temp dir matcher only knows forward slashes, but a Windows build records e.g. C:\Temp\<tempdir>\src\helper.cpp
+    const normalised = file.replaceAll('\\', '/');
+    return maskRootdir(normalised) !== normalised;
+}
+
 export function changeExtension(filename: string, newExtension: string): string {
     const lastDot = filename.lastIndexOf('.');
     if (lastDot === -1) return filename + newExtension;
@@ -134,10 +163,10 @@ function _parseOutputLine(line: string, inputFilename?: string, pathPrefix?: str
     return line;
 }
 
-function parseSeverity(message: string): number {
-    if (message.startsWith('warning')) return 2;
-    if (message.startsWith('note') || message.startsWith('help')) return 1;
-    return 3;
+export function parseSeverity(message: string): DiagnosticSeverity {
+    if (message.startsWith('warning')) return DiagnosticSeverity.Warning;
+    if (message.startsWith('note') || message.startsWith('help')) return DiagnosticSeverity.Note;
+    return DiagnosticSeverity.Error;
 }
 
 const SOURCE_RE = /^\s*<source>[(:](\d+)(:?,?(\d+):?)?[):]*\s*(.*)/;
@@ -199,7 +228,7 @@ function applyParse_AtFileLine(lineObj: ResultLine, filteredLine: string) {
                 line: Number.parseInt(match[2], 10),
                 column: 0,
                 text: filteredLine,
-                severity: 3,
+                severity: DiagnosticSeverity.Error,
             };
         } else if (!match[1].startsWith('/')) {
             lineObj.tag = {
@@ -207,7 +236,7 @@ function applyParse_AtFileLine(lineObj: ResultLine, filteredLine: string) {
                 line: Number.parseInt(match[2], 10),
                 column: 0,
                 text: filteredLine,
-                severity: 3,
+                severity: DiagnosticSeverity.Error,
             };
         }
     }
@@ -351,13 +380,13 @@ export function parseRustOutput(lines: string, inputFilename?: string, pathPrefi
                     line,
                     column,
                     text: '', // Left empty so that it does not show up in the editor
-                    severity: 3,
+                    severity: DiagnosticSeverity.Error,
                 };
                 relatedFrame = primary ? undefined : lineObj.tag;
             } else if (relatedFrame) {
                 const label = filteredLine.match(labelRe);
                 if (label?.groups) {
-                    lineObj.tag = {...relatedFrame, text: label.groups.label, severity: 1};
+                    lineObj.tag = {...relatedFrame, text: label.groups.label, severity: DiagnosticSeverity.Note};
                     relatedFrame = undefined;
                 } else if (/^[A-Za-z]/.test(filteredLine)) {
                     // the next headline: the related location had no label
@@ -615,6 +644,19 @@ export async function fileExists(filename: string): Promise<boolean> {
     }
 }
 
+/**
+ * True only for a regular file. Symlinks are not followed: a link, FIFO, device or directory left where a compiler
+ * output was expected is treated as no output, so reading it can't block or pull in a file from elsewhere.
+ */
+export async function isRegularFile(filename: string): Promise<boolean> {
+    try {
+        const stat = await fs.lstat(filename);
+        return stat.isFile();
+    } catch {
+        return false;
+    }
+}
+
 export async function dirExists(dir: string): Promise<boolean> {
     try {
         const stat = await fs.stat(dir);
@@ -665,6 +707,26 @@ export function asSafeVer(semver: string | number | null | undefined): string {
     return magic_semver.non_trunk;
 }
 
+/**
+ * JDK 10 enables AVX-512 by default (JDK-8185415) with an uninitialized k1 opmask in arraycopy stubs
+ * (fixed in JDK 11 via JDK-8209735 / JDK-8211251), corrupting byte[] copies on AVX-512 CPUs when
+ * glibc EVEX string functions clobber k1. Restricting x86 HotSpot to AVX2 avoids those stubs.
+ */
+export function jdk10RuntimeWorkaroundFlags(
+    langId: string | undefined,
+    semver: string | number | null | undefined,
+): string[] {
+    const arch = os.arch();
+    if (langId !== 'java' || (arch !== 'x64' && arch !== 'ia32')) {
+        return [];
+    }
+    const ver = asSafeVer(semver);
+    if (semverParser.gte(ver, '10.0.0', true) && semverParser.lt(ver, '11.0.0', true)) {
+        return ['-XX:UseAVX=2'];
+    }
+    return [];
+}
+
 export function processExecutionResult(input: UnprocessedExecResult, inputFilename?: string): BasicExecutionResult {
     const start = performance.now();
     const stdout = parseOutput(input.stdout, inputFilename);
@@ -702,7 +764,7 @@ export async function sleep(ms: number) {
 }
 
 export function resultLinesToText(lines: ResultLine[]): string {
-    return lines.map(line => line.text).join('\n');
+    return lines.map(line => filterEscapeSequences(line.text)).join('\n');
 }
 
 /**
@@ -713,6 +775,47 @@ export async function tryReadTextFile(filename: string): Promise<string | undefi
         return await fs.readFile(filename, 'utf8');
     } catch {
         return undefined;
+    }
+}
+
+export class OutputFileTooLargeError extends Error {
+    constructor(
+        readonly size: number,
+        readonly maxBytes: number,
+    ) {
+        super(`Output file too large (${size} > ${maxBytes} bytes)`);
+        this.name = 'OutputFileTooLargeError';
+    }
+}
+
+/**
+ * Read a file whose size user code or flags control, such as a compiler's output, throwing `OutputFileTooLargeError`
+ * rather than reading more than `maxBytes`. FIFOs and symlinks are dealt with for every request directory by the
+ * sweep in request-dir-sweep.ts and the nosymfollow temp mount, so only size is checked here.
+ */
+export async function readOutputFile(filename: string, maxBytes: number): Promise<Buffer>;
+export async function readOutputFile(filename: string, maxBytes: number, encoding: BufferEncoding): Promise<string>;
+export async function readOutputFile(
+    filename: string,
+    maxBytes: number,
+    encoding?: BufferEncoding,
+): Promise<Buffer | string> {
+    const handle = await fs.open(filename, 'r');
+    try {
+        const {size} = await handle.stat();
+        if (size > maxBytes) throw new OutputFileTooLargeError(size, maxBytes);
+        // Read no more than the size just checked, so a file that grows after the stat still can't exceed the cap.
+        const buffer = Buffer.alloc(size);
+        let offset = 0;
+        while (offset < size) {
+            const {bytesRead} = await handle.read(buffer, offset, size - offset, offset);
+            if (bytesRead === 0) break;
+            offset += bytesRead;
+        }
+        const contents = buffer.subarray(0, offset);
+        return encoding ? contents.toString(encoding) : contents;
+    } finally {
+        await handle.close();
     }
 }
 
@@ -738,4 +841,20 @@ export async function outputTextFile(filepath: string, contents: string): Promis
 export async function ensureFileExists(filepath: string): Promise<void> {
     await fs.mkdir(path.dirname(filepath), {recursive: true});
     await (await fs.open(filepath, 'a')).close();
+}
+
+/**
+ * Joins arguments into one string for an environment variable such as CXXFLAGS. CMake copies that string verbatim
+ * into the generated build commands, which Make or Ninja runs through a POSIX shell, so each argument is
+ * single-quoted to survive as one word. Make and Ninja both expand `$` before the shell sees it, hence `$$`.
+ */
+export function joinArgumentsForShellEnvironment(args: string[]): string {
+    return args
+        .map(arg => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''").replaceAll('$', '$$$$')}'`))
+        .join(' ');
+}
+
+/** The inverse of {@link joinArgumentsForShellEnvironment}. */
+export function splitArgumentsFromShellEnvironment(joined: string | undefined): string[] {
+    return splitArguments(joined?.replaceAll('$$', '$'));
 }

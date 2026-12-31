@@ -95,7 +95,8 @@ and also changing whether we try to link and execute the resulting code.
 
 Compiler Explorer allows you to edit your code and see what it outputs, once compiled. There are two ways to do this:
 
-1. In the default "assembly" view, tick the "Execute the code" option in the compiler options. This will then show the
+1. In the default "assembly" view, tick the "Execute the code" option in the compiler's "Output..." menu. This will then
+   show the
    assembly output, and the program output will be displayed in the output window (where the compiler errors etc would
    be shown).
 2. The "Execute only" view doesn't show any assembly and lets you just see the output of your program. This also has the
@@ -103,7 +104,7 @@ Compiler Explorer allows you to edit your code and see what it outputs, once com
 
 ### Using the assembly view
 
-To use the first approach, click the "Options" dropdown on the assembly window, then tick the "Execute the code":
+To use the first approach, click the "Output..." dropdown on the assembly window, then tick "Execute the code":
 
 ![Execute the code](images/Execute.png)
 
@@ -146,7 +147,7 @@ Tool windows include separate binary tools that run over the result of compilati
 example, we can run the UNIX command `strings` over the compilation result to show all the strings in the binary. To add
 a tool, use the "Add tool..." button on the assembly view.
 
-Compiler Explorer supports integrating with some sister sites: CPP Insights, and Quick-Bench. We also emit a number of
+Compiler Explorer supports integrating with some sister sites: CPP Insights and ABI Explorer. We also emit a number of
 other metrics about the compilation, accessible from the bottom of the assembly window:
 
 ![Some other stuff](images/brief_overview.png)

@@ -41,7 +41,7 @@ import path from 'node:path';
 
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
-import {BaseCompiler} from '../lib/base-compiler.js';
+import {BaseCompiler, completedExecution} from '../lib/base-compiler.js';
 import {cmakeBuildSystem} from '../lib/build-systems/index.js';
 import {BaseCache} from '../lib/cache/base.js';
 import {CompilationEnvironment} from '../lib/compilation-env.js';
@@ -129,6 +129,7 @@ const FRONTEND_COMPILER_OPTIONS_ORDER = [
     'produceRustMacroExp',
     'produceRustHir',
     'produceHaskellCore',
+    'produceMachIr',
     'produceHaskellStg',
     'produceHaskellCmm',
     'produceLeanC',
@@ -288,7 +289,7 @@ async function recordCacheKeys(
 }
 
 const noRunNeeded = (compiler: BaseCompiler) =>
-    vi.spyOn(compiler, 'doExecution').mockResolvedValue({code: 0, stdout: [], stderr: []} as any);
+    vi.spyOn(compiler, 'doExecution').mockResolvedValue(completedExecution({code: 0, stdout: [], stderr: []} as any));
 
 describe('Compilation cache key', () => {
     afterEach(() => vi.restoreAllMocks());
@@ -349,6 +350,42 @@ describe('Compilation cache key', () => {
                 libraries: [{id: 'boost', version: '190'}],
                 files: [],
             });
+        });
+
+        it('with a Release library: buildType is in the key, so Debug and Release results never share it', async () => {
+            const {key} = await recordCacheKeys(
+                compilerPaneBody({libraries: [{id: 'benchmark', version: '190', buildType: 'Release'}]}),
+            );
+            expectKey(key, {
+                compiler: KEY_COMPILER,
+                source: SOURCE,
+                options: ['-O2'],
+                backendOptions: UI_COMPILER_OPTIONS,
+                filters: UI_FILTERS,
+                tools: [],
+                libraries: [{id: 'benchmark', version: '190', buildType: 'Release'}],
+                files: [],
+            });
+            const {key: debugKey} = await recordCacheKeys(
+                compilerPaneBody({libraries: [{id: 'benchmark', version: '190'}]}),
+            );
+            expect(JSON.stringify(debugKey)).not.toEqual(JSON.stringify(key));
+        });
+
+        it('with a Release library and execution: the run key differs from Debug too', async () => {
+            const runKeyFor = async (library: Record<string, string>) => {
+                const body = compilerPaneBody({filters: {execute: true}, libraries: [library]});
+                body.options.executeParameters = {args: [] as any, stdin: ''};
+                const {gets} = await recordCacheKeys(body);
+                expect(gets).toHaveLength(2);
+                return gets[1];
+            };
+            const release = await runKeyFor({id: 'benchmark', version: '190', buildType: 'Release'});
+            const debug = await runKeyFor({id: 'benchmark', version: '190'});
+            expect(release).not.toEqual(debug);
+            expect(JSON.parse(release as string).key.libraries).toEqual([
+                {id: 'benchmark', version: '190', buildType: 'Release'},
+            ]);
         });
 
         it('with a tool added, as it is looked up (see "with tools" for how it is stored)', async () => {

@@ -24,12 +24,13 @@
 
 import {CacheKey} from '../../types/compilation/compilation.interfaces.js';
 import {CompilerInfo} from '../../types/compiler.interfaces.js';
+import type {LibraryBuildType} from '../../types/libraries/libraries.interfaces.js';
 import {CompilationEnvironment} from '../compilation-env.js';
 import {BuildEnvSetupCeConanDirect, ConanBuildProperties} from './ceconan.js';
 
 export class BuildEnvSetupCeConanCircleDirect extends BuildEnvSetupCeConanDirect {
-    private linkedCompilerId: string;
-    private linkedCompilerType: string;
+    private readonly linkedCompilerId: string;
+    private readonly linkedCompilerType: string;
 
     static override get key() {
         return 'ceconan-circle';
@@ -42,8 +43,8 @@ export class BuildEnvSetupCeConanCircleDirect extends BuildEnvSetupCeConanDirect
         this.linkedCompilerType = compilerInfo.buildenvsetup!.props('linkedCompilerType');
     }
 
-    override async getConanBuildProperties(key: CacheKey): Promise<ConanBuildProperties> {
-        const props = await super.getConanBuildProperties(key);
+    override async getConanBuildProperties(key: CacheKey, buildType: LibraryBuildType): Promise<ConanBuildProperties> {
+        const props = await super.getConanBuildProperties(key, buildType);
         props['compiler'] = this.linkedCompilerType;
         props['compiler.version'] = this.linkedCompilerId;
         return props;

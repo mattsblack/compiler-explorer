@@ -29,8 +29,7 @@ import path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {copyNeededDlls} from '../../lib/binaries/win-utils.js';
-import {Win32MingWClang} from '../../lib/compilers/win32-mingw-clang.js';
-import {Win32MingWGcc} from '../../lib/compilers/win32-mingw-gcc.js';
+import {Win32MingWClang, Win32MingWGcc} from '../../lib/compilers/win32-mingw.js';
 import {makeCompilationEnvironment, makeFakeCompilerInfo} from '../utils.js';
 
 vi.mock('../../lib/binaries/win-utils.js', () => ({copyNeededDlls: vi.fn()}));
@@ -79,4 +78,20 @@ describe.each([
 
         expect(copyNeededDlls).not.toHaveBeenCalled();
     });
+});
+
+it.each([
+    ['gcc', Win32MingWGcc],
+    ['clang', Win32MingWClang],
+] as const)('MinGW %s moves a separate -l and its library after the input', (_name, Compiler) => {
+    const compiler = new Compiler(
+        makeFakeCompilerInfo({exe: 'g++.exe', lang: 'c++'}),
+        makeCompilationEnvironment({languages: {'c++': {id: 'c++'}}}),
+    );
+    expect(compiler.orderArguments([], 'input.cpp', [], [], [], [], ['-l', 'ws2_32', '-O2'], [])).toEqual([
+        '-O2',
+        'input.cpp',
+        '-l',
+        'ws2_32',
+    ]);
 });

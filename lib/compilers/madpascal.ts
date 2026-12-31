@@ -22,7 +22,6 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
-import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import {CompilationResult, ExecutionOptionsWithEnv} from '../../types/compilation/compilation.interfaces.js';
@@ -110,10 +109,6 @@ export class MadPascalCompiler extends BaseCompiler {
         execOptions: ExecutionOptionsWithEnv,
         filters?: ParseFiltersAndOutputOptions,
     ): Promise<CompilationResult> {
-        if (!execOptions) {
-            execOptions = this.getDefaultExecOptions();
-        }
-
         const tmpDir = path.dirname(inputFilename);
         if (!execOptions.customCwd) {
             execOptions.customCwd = tmpDir;
@@ -172,7 +167,7 @@ export class MadPascalCompiler extends BaseCompiler {
             return result;
         }
 
-        result.asm = this.postProcessObjdumpOutput(await fs.readFile(listingFilename, 'utf8'));
+        result.asm = this.postProcessObjdumpOutput(await this.readOutputText(listingFilename, 'listing'));
 
         return result;
     }

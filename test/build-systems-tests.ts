@@ -22,6 +22,7 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
+import {execFileSync} from 'node:child_process';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -43,9 +44,9 @@ import {
 import {MakeBuildSystem} from '../lib/build-systems/make.js';
 import {MavenBuildSystem} from '../lib/build-systems/maven.js';
 import {CompilationEnvironment} from '../lib/compilation-env.js';
+import {JavaCompiler} from '../lib/compilers/java.js';
 import {RustCompiler} from '../lib/compilers/rust.js';
-import {Win32MingWClang} from '../lib/compilers/win32-mingw-clang.js';
-import {Win32MingWGcc} from '../lib/compilers/win32-mingw-gcc.js';
+import {Win32MingWClang, Win32MingWGcc} from '../lib/compilers/win32-mingw.js';
 import {Win32VcCompiler} from '../lib/compilers/win32-vc.js';
 import {ParsedRequest} from '../lib/handlers/compile.js';
 import {
@@ -56,7 +57,8 @@ import {
     isBuildSystemId,
     isManifestLanguageId,
 } from '../shared/build-systems.js';
-import {BypassCache} from '../types/compilation/compilation.interfaces.js';
+import {BypassCache, CompilerBackendOptions} from '../types/compilation/compilation.interfaces.js';
+import {CompilerOverrideType, ConfiguredOverrideEnv} from '../types/compilation/compiler-overrides.interfaces.js';
 import {CompilerInfo} from '../types/compiler.interfaces.js';
 import {makeCompilationEnvironment, makeFakeCompilerInfo} from './utils.js';
 
@@ -85,11 +87,11 @@ function makeCompiler(env: CompilationEnvironment, info: Partial<CompilerInfo> =
 }
 
 /** An `env` compiler override, as the overrides widget produces. */
-function envOverride(vars: Record<string, string>) {
-    return {name: 'env', values: Object.entries(vars).map(([name, value]) => ({name, value}))};
+function envOverride(vars: Record<string, string>): ConfiguredOverrideEnv {
+    return {name: CompilerOverrideType.env, values: Object.entries(vars).map(([name, value]) => ({name, value}))};
 }
 
-function makeParsedRequest(backendOptions: Record<string, any> = {}): ParsedRequest {
+function makeParsedRequest(backendOptions: CompilerBackendOptions = {}): ParsedRequest {
     return {
         source: 'project(test)',
         options: [],
@@ -349,6 +351,27 @@ describe('CMake build system', () => {
         expect(plan.getCompilationOptions()).toContain('-fsome-flag');
     });
 
+    it.skipIf(process.platform === 'win32')('keeps each user argument as one word in the compiler flags', async () => {
+        const env = makeEnv();
+        const compiler = makeCompiler(env, {options: '-fsome-flag'});
+        const ctx = makeContext(compiler, env, makeParsedRequest());
+        const userOptions = ['-DMSG=a b', "-DQUOTE=it's", '-DHOME=$HOME'];
+        ctx.libsAndOptions = {libraries: [], options: userOptions};
+
+        const plan = await cmakeBuildSystem.getBuildPlan(ctx);
+
+        // Make and Ninja expand `$$` to `$` and then give the line to a POSIX shell, so do the same here.
+        const flags = plan.steps[0].execParams.env.CXXFLAGS.replaceAll('$$', '$');
+        const words = execFileSync('sh', ['-c', 'for a in ' + flags + '; do printf "%s\\n" "$a"; done'], {
+            env: {HOME: '/not/expanded'},
+        })
+            .toString()
+            .split('\n')
+            .slice(0, -1);
+        expect(words).toEqual(['-fsome-flag', ...userOptions]);
+        expect(plan.getCompilationOptions()).toEqual(['-fsome-flag', ...userOptions]);
+    });
+
     it('asks for the ninja generator when configured to', async () => {
         const env = makeEnv({useninja: true});
         const compiler = makeCompiler(env);
@@ -485,7 +508,6 @@ describe('Cargo build system', () => {
         const compiler = makeRustCompiler(env, {libPath: ['/opt/rust/lib']});
         const request = makeParsedRequest();
         const cacheKey = compiler.getBuildProjectCacheKey(cargoBuildSystem, request, []);
-
         const build = await (compiler as any).prepareProjectBuild(
             cargoBuildSystem,
             request,
@@ -733,8 +755,8 @@ describe('Maven build system', () => {
         });
     }
 
-    function makeJavaCompiler(env: CompilationEnvironment, info: Partial<CompilerInfo> = {}): BaseCompiler {
-        return new BaseCompiler(
+    function makeJavaCompiler(env: CompilationEnvironment, info: Partial<CompilerInfo> = {}): JavaCompiler {
+        return new JavaCompiler(
             makeFakeCompilerInfo({exe: JAVAC_EXE, lang: 'java', ldPath: [], libPath: [], ...info}),
             env,
         );
@@ -1011,7 +1033,29 @@ describe('Maven build system', () => {
             const noMain = {...makeMavenContext(compiler, env, makeParsedRequest()), dirPath};
             const plan = await mavenBuildSystem.prepareExecution(noMain, path.join(dirPath, 'output.jar'));
 
-            expect('cannotRun' in plan && plan.cannotRun).toMatch(/main\(String\[\]\)/);
+            expect('cannotRun' in plan && plan.cannotRun).toMatch(/none of the compiled classes has a `main`/);
+        } finally {
+            fsSync.rmSync(dirPath, {recursive: true, force: true});
+        }
+    });
+
+    it('runs a main that needs neither `public`, `static` nor a parameter, which only JDK 25 can', async () => {
+        const env = makeJavaEnv();
+        const compiler = makeJavaCompiler(env);
+        const dirPath = fsSync.mkdtempSync(path.join(os.tmpdir(), 'ce-maven-run-'));
+        try {
+            const packageDir = path.join(dirPath, 'target', 'classes', 'demo');
+            fsSync.mkdirSync(packageDir, {recursive: true});
+            fsSync.writeFileSync(path.join(packageDir, 'App.class'), '');
+            const javap = vi.spyOn(compiler, 'exec').mockResolvedValue({
+                code: 0,
+                stdout: 'Compiled from "App.java"\npublic class demo.App {\n  public demo.App();\n  void main();\n}\n',
+            } as any);
+            const ctx = {...makeMavenContext(compiler, env, makeParsedRequest()), dirPath};
+            const plan = await mavenBuildSystem.prepareExecution(ctx, path.join(dirPath, 'output.jar'));
+
+            expect(javap.mock.calls[0][1]).toEqual([path.join('demo', 'App.class')]);
+            expect('args' in plan && plan.args?.at(-1)).toEqual('demo.App');
         } finally {
             fsSync.rmSync(dirPath, {recursive: true, force: true});
         }
@@ -1021,6 +1065,42 @@ describe('Maven build system', () => {
         const offline = 'Cannot access central (https://repo.maven.apache.org/maven2) in offline mode';
         expect(MavenBuildSystem.explainFailure(offline)).toMatch(/cannot download from Maven Central/);
         expect(MavenBuildSystem.explainFailure('BUILD FAILURE: compilation error')).toBeUndefined();
+    });
+
+    it('passes -XX:UseAVX=2 when running a Maven project on JDK 10 on x86-64', async () => {
+        const dirPath = fsSync.mkdtempSync(path.join(os.tmpdir(), 'ce-maven-jdk10-'));
+        try {
+            fsSync.mkdirSync(path.join(dirPath, 'target', 'classes'), {recursive: true});
+            vi.spyOn(JavaCompiler.prototype, 'findMainClass').mockResolvedValue('pkg.Main');
+
+            const env = makeJavaEnv();
+            vi.spyOn(os, 'arch').mockReturnValue('x64');
+            const jdk10 = makeJavaCompiler(env, {semver: '10.0.2'});
+            const jdk10Plan = await mavenBuildSystem.prepareExecution(
+                {...makeMavenContext(jdk10, env, makeParsedRequest()), dirPath},
+                path.join(dirPath, 'output.jar'),
+            );
+            expect('args' in jdk10Plan && jdk10Plan.args).toContain('-XX:UseAVX=2');
+            const build = await mavenBuildSystem.getBuildPlan(makeMavenContext(jdk10, env, makeParsedRequest()));
+            expect(build.steps[0].execParams.env.MAVEN_OPTS).toContain('-XX:UseAVX=2');
+
+            const jdk11 = makeJavaCompiler(env, {semver: '11.0.2'});
+            const jdk11Plan = await mavenBuildSystem.prepareExecution(
+                {...makeMavenContext(jdk11, env, makeParsedRequest()), dirPath},
+                path.join(dirPath, 'output.jar'),
+            );
+            expect('args' in jdk11Plan && jdk11Plan.args).not.toContain('-XX:UseAVX=2');
+
+            vi.spyOn(os, 'arch').mockReturnValue('arm64');
+            const arm64Plan = await mavenBuildSystem.prepareExecution(
+                {...makeMavenContext(jdk10, env, makeParsedRequest()), dirPath},
+                path.join(dirPath, 'output.jar'),
+            );
+            expect('args' in arm64Plan && arm64Plan.args).not.toContain('-XX:UseAVX=2');
+        } finally {
+            vi.restoreAllMocks();
+            fsSync.rmSync(dirPath, {recursive: true, force: true});
+        }
     });
 });
 
@@ -1190,7 +1270,7 @@ describe('Make build system', () => {
         const env = makeMakeEnv();
         const compiler = makeCppCompiler(env);
         const prepare = vi.spyOn(compiler, 'prepareArtifactExecution');
-        const store = vi.spyOn(compiler as any, 'storePackageWithExecutable').mockResolvedValue(undefined);
+        const store = vi.spyOn(compiler as any, 'storePackageWithExecutable').mockResolvedValue(true);
 
         class Builds extends MakeBuildSystem {
             override async getBuildPlan(): Promise<BuildPlan> {
@@ -1213,6 +1293,71 @@ describe('Make build system', () => {
         expect(path.basename(prepare.mock.calls[0][0])).toEqual('demo');
         expect(prepare.mock.invocationCallOrder[0]).toBeLessThan(store.mock.invocationCallOrder[0]);
         vi.restoreAllMocks();
+    });
+
+    describe('a selected library with no package', () => {
+        const unavailable = {downloads: [], unavailableLibraries: [{id: 'date', version: 'trunk'}]};
+        const note = {text: 'Library date version trunk is not available for this compiler and options'};
+
+        afterEach(() => {
+            vi.restoreAllMocks();
+        });
+
+        it('is noted in the first build step, as the panes show the steps', async () => {
+            const env = makeMakeEnv();
+            const compiler = makeCppCompiler(env);
+            vi.spyOn(compiler, 'setupBuildEnvironment').mockResolvedValue(unavailable);
+            const makeError = {text: 'date/date.h: No such file or directory'};
+            vi.spyOn(compiler, 'doBuildstep').mockImplementation(async () => ({
+                code: 2,
+                timedOut: false,
+                okToCache: true,
+                stdout: [],
+                stderr: [makeError],
+                execTime: 1,
+                filenameTransform: (name: string) => name,
+            }));
+
+            class OneStep extends MakeBuildSystem {
+                override async getBuildPlan(): Promise<BuildPlan> {
+                    return {
+                        getCompilationOptions: () => [],
+                        steps: [{name: 'make', exe: 'make', args: [], execParams: {env: {}}, failureMessage: '<x>'}],
+                    };
+                }
+            }
+
+            const result = await compiler.buildProject(new OneStep(), [], makeParsedRequest(), BypassCache.Compilation);
+
+            expect(result.buildsteps?.[0].stderr).toEqual([note, makeError]);
+            expect(result.stderr).toEqual([]);
+        });
+
+        it("is noted in the build's own output when there is no step to put it in", async () => {
+            const env = makeMakeEnv();
+            const compiler = makeCppCompiler(env);
+            vi.spyOn(compiler, 'setupBuildEnvironment').mockResolvedValue(unavailable);
+            vi.spyOn(compiler as any, 'storePackageWithExecutable').mockResolvedValue(true);
+
+            class NoSteps extends MakeBuildSystem {
+                override async getBuildPlan(): Promise<BuildPlan> {
+                    return {getCompilationOptions: () => [], steps: []};
+                }
+
+                override async finaliseArtifact(): Promise<string | undefined> {
+                    return undefined;
+                }
+            }
+
+            const result = await compiler.buildProject(
+                new NoSteps(),
+                [],
+                makeParsedRequest({skipAsm: true}),
+                BypassCache.Compilation,
+            );
+
+            expect(result.stderr).toEqual([note]);
+        });
     });
 
     it('reports a missing launcher, which is thrown while working out what to run', async () => {
@@ -1265,7 +1410,7 @@ describe('Project build cache key', () => {
         }
     }
 
-    async function executableHash(supportsDarkBackgroundColours: boolean, backendOptions: Record<string, any>) {
+    async function executableHash(supportsDarkBackgroundColours: boolean, backendOptions: CompilerBackendOptions) {
         const env = makeCompilationEnvironment({languages, props: {make: '/usr/bin/make'}});
         const compiler = makeCompiler(env, {supportsDarkBackgroundColours});
         const getExecutableHash = vi.spyOn(env, 'getExecutableHash');

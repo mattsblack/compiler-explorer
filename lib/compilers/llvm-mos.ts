@@ -24,7 +24,11 @@
 
 import path from 'node:path';
 
-import type {CompilationResult, FiledataPair} from '../../types/compilation/compilation.interfaces.js';
+import type {
+    CompilationResult,
+    CompilerBackendOptions,
+    FiledataPair,
+} from '../../types/compilation/compilation.interfaces.js';
 import type {PreliminaryCompilerInfo} from '../../types/compiler.interfaces.js';
 import type {ParseFiltersAndOutputOptions} from '../../types/features/filters.interfaces.js';
 import {ArtifactType} from '../../types/tool.interfaces.js';
@@ -33,6 +37,12 @@ import {CompilationEnvironment} from '../compilation-env.js';
 import {ParsedRequest} from '../handlers/compile.js';
 import * as utils from '../utils.js';
 import {ClangCompiler} from './clang.js';
+
+// A linked build leaves the ROM or PRG next to an output.s.elf. Without one, output.s is whatever the
+// compile wrote, which for binaryObject is a relocatable ELF object: never a ROM or a program.
+function isNotElf(buffer: Buffer): boolean {
+    return !(buffer.length >= 4 && buffer[0] === 0x7f && buffer.toString('latin1', 1, 4) === 'ELF');
+}
 
 export class LLVMMOSCompiler extends ClangCompiler {
     static override get key() {
@@ -49,8 +59,14 @@ export class LLVMMOSCompiler extends ClangCompiler {
         return [`-DCMAKE_PREFIX_PATH=${this.toolchainPath}`];
     }
 
-    override fixFiltersForCompiler(filters: ParseFiltersAndOutputOptions, options: string[], files: FiledataPair[]) {
+    override fixFiltersForCompiler(
+        filters: ParseFiltersAndOutputOptions,
+        options: string[],
+        files: FiledataPair[],
+        backendOptions: CompilerBackendOptions,
+    ) {
         filters.binary = false;
+        super.fixFiltersForCompiler(filters, options, files, backendOptions);
     }
 
     override getCMakeExtToolchainParam(): string {
@@ -90,7 +106,7 @@ export class LLVMMOSCompiler extends ClangCompiler {
             }
 
             if (await utils.fileExists(nesFile)) {
-                await addArtifactToResult(res, nesFile, ArtifactType.nesrom);
+                await addArtifactToResult(res, nesFile, ArtifactType.nesrom, undefined, isNotElf);
             }
         } else if (this.compiler.exe.includes('c64')) {
             let prgFile = outputFilename;
@@ -99,7 +115,7 @@ export class LLVMMOSCompiler extends ClangCompiler {
             }
 
             if (await utils.fileExists(prgFile)) {
-                await addArtifactToResult(res, prgFile, ArtifactType.c64prg);
+                await addArtifactToResult(res, prgFile, ArtifactType.c64prg, undefined, isNotElf);
             }
         }
 

@@ -44,7 +44,7 @@ interface ASICSelection {
 
 // RGA := Radeon GPU Analyzer
 export class RGACompiler extends BaseCompiler {
-    private dxcPath: string;
+    private readonly dxcPath: string;
 
     static get key() {
         return 'rga';
@@ -107,10 +107,6 @@ Please supply an ASIC from the following options:`,
         inputFilename: string,
         execOptions: ExecutionOptionsWithEnv,
     ): Promise<CompilationResult> {
-        if (!execOptions) {
-            execOptions = this.getDefaultExecOptions();
-        }
-
         if (!execOptions.customCwd) {
             execOptions.customCwd = path.dirname(inputFilename);
         }
@@ -209,9 +205,19 @@ Please supply an ASIC from the following options:`,
                 // The register analysis file contains a legend, and register liveness data
                 // for each line of disassembly. Interleave those lines into the final output
                 // as assembly comments.
-                const asm = await fs.readFile(outputFile, 'utf8');
+                let asm: string;
+                let analysis: string;
+                try {
+                    asm = await utils.readOutputFile(outputFile, this.maxOutputSize(), 'utf8');
+                    analysis = await utils.readOutputFile(registerAnalysisFile, this.maxOutputSize(), 'utf8');
+                } catch (e) {
+                    if (!(e instanceof utils.OutputFileTooLargeError)) throw e;
+                    // Leave the ISA uninterleaved: if it's the one too large, postProcess reports that.
+                    rgaResult.stdout += '\nRGA output too large to annotate with register liveness.';
+                    rgaResult.execTime = utils.deltaTimeNanoToMili(startTime, process.hrtime.bigint());
+                    return rgaResult;
+                }
                 const asmLines = asm.split(/\r?\n/);
-                const analysis = await fs.readFile(registerAnalysisFile, 'utf8');
                 const analysisLines = analysis.split(/\r?\n/);
 
                 // The first few lines of the register analysis are the legend. Emit those lines
